@@ -26,7 +26,8 @@ include $(DEVKITARM)/3ds_rules
 # TOPDIR, not CURDIR: this Makefile is re-invoked from build/, where CURDIR is
 # the build directory.
 CORE_DEFS   :=  -DVIDEO_RGB565 -DHAVE_STDINT_H \
-                -I$(TOPDIR)/third_party/gambatte/libgambatte/include
+                -I$(TOPDIR)/third_party/gambatte/libgambatte/include \
+                -I$(TOPDIR)/third_party/blipper
 CORE_LIB    :=  $(TOPDIR)/third_party/gambatte/libgambatte.a
 
 BUILD       :=  build

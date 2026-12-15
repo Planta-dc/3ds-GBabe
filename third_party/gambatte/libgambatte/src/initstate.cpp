@@ -1147,7 +1147,7 @@ static void setInitialDmgIoamhram(unsigned char ioamhram[]) {
 
 } // anon namespace
 
-void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbMode, bool const clearSram) {
+void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbMode, bool const clearSram, unsigned const headerChecksum) {
 	static unsigned char const cgbObjpDump[0x40] = {
 		0x00, 0x00, 0xF2, 0xAB,
 		0x61, 0xC2, 0xD9, 0xBA,
@@ -1170,14 +1170,31 @@ void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbM
 	state.cpu.cycleCounter = cgb ? 0x102A0 : 0x102A0 + 0x8D2C;
 	state.cpu.pc = 0x100;
 	state.cpu.sp = 0xFFFE;
-	state.cpu.a = cgb * 0x10 | 0x01;
-	state.cpu.b = cgb & gbaCgbMode;
-	state.cpu.c = 0x13;
-	state.cpu.d = 0x00;
-	state.cpu.e = 0xD8;
-	state.cpu.f = 0xB0;
-	state.cpu.h = 0x01;
-	state.cpu.l = 0x4D;
+	/* The registers the boot ROM hands over at 0x100 (Pan Docs, Power Up
+	 * Sequence, CPU registers; Mooneye acceptance/boot_regs-dmgABC and
+	 * boot_regs-cgb): a Game Boy (DMG) A=01 B=00 C=13 D=00 E=D8 H=01 L=4D,
+	 * F=B0 (Z set, H and C set unless the header checksum at 0x14D is 00,
+	 * then F=80); a Game Boy Color in Color mode A=11 F=80 B=00 C=00
+	 * D=FF E=56 H=00 L=0D. */
+	if (cgb) {
+		state.cpu.a = 0x11;
+		state.cpu.b = gbaCgbMode ? 0x01 : 0x00;
+		state.cpu.c = 0x00;
+		state.cpu.d = 0xFF;
+		state.cpu.e = 0x56;
+		state.cpu.f = gbaCgbMode ? 0x00 : 0x80;
+		state.cpu.h = 0x00;
+		state.cpu.l = 0x0D;
+	} else {
+		state.cpu.a = 0x01;
+		state.cpu.b = 0x00;
+		state.cpu.c = 0x13;
+		state.cpu.d = 0x00;
+		state.cpu.e = 0xD8;
+		state.cpu.f = headerChecksum ? 0xB0 : 0x80;
+		state.cpu.h = 0x01;
+		state.cpu.l = 0x4D;
+	}
 	state.cpu.skip = false;
 
 	/* On a real Game Boy, battery-backed cartridge RAM survives a

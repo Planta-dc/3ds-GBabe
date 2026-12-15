@@ -55,9 +55,12 @@ long GB::runFor(gambatte::video_pixel_t *const videoBuf, const int pitch,
    
 void GB::Priv::full_init(bool const clearSram) {
    SaveState state;
-   
+
    cpu.setStatePtrs(state);
-   setInitState(state, cpu.isCgb(), gbaCgbMode, clearSram);
+   /* The header checksum at 0x14D decides the DMG boot F register
+    * (0xB0 when nonzero, 0x80 when 00). Read it from ROM bank 0. */
+   unsigned headerChecksum = cpu.rombank0_ptr() ? ((unsigned char*)cpu.rombank0_ptr())[0x14D] : 0;
+   setInitState(state, cpu.isCgb(), gbaCgbMode, clearSram, headerChecksum);
    
    cpu.mem_.bootloader.reset();
    cpu.mem_.bootloader.set_address_space_start((void*)cpu.rombank0_ptr());

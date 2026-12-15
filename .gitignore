@@ -56,3 +56,4 @@ libretro/obj-ctr/
 libretro/gbabe-coretest
 libretro/libgbabe_libretro.so
 libretro/libgbabe_libretro_ctr.a
+extracted/

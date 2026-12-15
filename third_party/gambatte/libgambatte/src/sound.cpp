@@ -52,7 +52,8 @@ namespace gambatte
       ,  soVol_(0)
       ,  rsum_(0x8000) // initialize to 0x8000 to prevent borrows from high word, xor away later
       ,  enabled_(false)
-   {
+      ,  deltas_(false)
+    {
    }
 
    void PSG::init(const bool cgb)
@@ -132,6 +133,9 @@ namespace gambatte
 
    size_t PSG::fillBuffer()
    {
+      if (deltas_)
+         return bufferPos_;
+
       uint_least32_t sum = rsum_;
       uint_least32_t *b = buffer_;
       unsigned n = bufferPos_;

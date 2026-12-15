@@ -24,8 +24,13 @@ namespace gambatte {
  * for callers that load a fresh cart (uninitialized SRAM should
  * read as 0xFF). Pass false from a soft-reset path so battery-
  * backed cartridge RAM survives the reset, matching real
- * hardware behavior. */
-void setInitState(struct SaveState &state, bool cgb, bool gbaCgbMode, bool clearSram = true);
+ * hardware behavior.
+ *
+ * headerChecksum is the ROM header checksum at 0x14D (0-255). Used
+ * for the DMG boot F register: F=0xB0 when the checksum is nonzero,
+ * 0x80 when it is 00 (Pan Docs, Power Up Sequence). */
+void setInitState(struct SaveState &state, bool cgb, bool gbaCgbMode,
+                  bool clearSram, unsigned headerChecksum = 0);
 }
 
 #endif

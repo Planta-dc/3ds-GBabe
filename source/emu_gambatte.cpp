@@ -21,9 +21,9 @@
  *           emulation - not before it, which is where the panel wait used to
  *           hide (docs/PORT-NOTES.md section 17).
  *   audio   Gambatte's APU produces 35112 stereo samples per frame at
- *           2097152 Hz. Two 8:1 box-average stages bring that to 32768 Hz
- *           (a second-order CIC decimator: nothing above 16 kHz folds back
- *           loudly, and it costs one add per sample per channel).
+ *           2097152 Hz. The blipper FIR (64 phases x 32 taps, Kaiser-windowed
+ *           sinc, baked int16 table) decimates by 64 to 32768 Hz. This is the
+ *           same resampler BreadBox uses.
  *   saves   .sav next to the ROM, in the same place and format the Walnut
  *           build used, so save data from an older install keeps working, and
  *           <rom>.rtc for MBC3/HuC3 clocks.
@@ -41,12 +41,12 @@
 #include <time.h>
 
 #include "audio.h"
+#include "blipper_audio.h"
 #include "emu.h"
 #include "log.h"
 #include "palette.h"
 
 #include "gambatte.h"
-#include "decimator.h"
 #include "resamp.h"
 
 /* ------------------------------------------------------------------------- */
@@ -102,11 +102,10 @@ bool error_pending;
 
 /* Gambatte's native audio rate is 35112 samples per frame, and 35112 / 59.7275
  * = 2097152 Hz exactly. That is 64x the rate the CSND channel is opened at, so
- * the decimation is 8 x 2 x 4: two box filters to get the rate down cheaply and
- * a 32-tap windowed sinc at 131072 Hz to do the anti-alias work where taps cost
- * least. See include/decimator.h for the shape and docs/PORT-NOTES.md 27/29 for
- * what the console measured each version at. */
-decimator stage;
+ * the blipper FIR (64 phases x 32 taps, Kaiser-windowed sinc, baked int16 table)
+ * decimates by 64. This is the same resampler BreadBox uses. See
+ * include/blipper_audio.h and third_party/blipper/blipper.h for the shape. */
+blipper_audio stage;
 
 /* 35112 stereo samples per frame, in 2064-sample calls (the core's own
  * front-end uses the same step size). */
@@ -456,6 +455,9 @@ extern "C" const char *emu_load(const char *path)
 	load_rtc();
 	sram_dirty = false;
 
+	/* Initialize the blipper FIR resampler. */
+	blipper_audio_init(&stage);
+
 	fill_info();
 	palette_set_auto_hash(info.auto_hash);
 	loaded = true;
@@ -493,6 +495,7 @@ extern "C" void emu_reset(void)
 	emu_flush_save();
 	error_pending = false;
 	core->reset();
+	blipper_audio_init(&stage); /* fresh resampler state */
 
 	/* reset() re-runs the power-on sequence, which drops the DMG palette
 	 * colours the front-end had pushed in. */
@@ -592,13 +595,15 @@ extern "C" void emu_run_frame(void)
 		if (samples > SOUND_BUF)
 			samples = SOUND_BUF; /* documented to overshoot by 2064 */
 
-		/* The decimation and the resampling, then the hand-over to CSND
-		 * as two separate figures. It only runs when the sound is
-		 * actually wanted. */
+		/* The blipper resampler (FIR) and the resampling, then the
+		 * hand-over to CSND as two separate figures. It only runs
+		 * when the sound is actually wanted. */
 		if (samples > 0 && audio_enabled())
 		{
-			const unsigned out = decimator_run(&stage, sound_buf,
-							   samples, audio_out);
+			const unsigned out = blipper_audio_run(&stage, sound_buf,
+								     samples, audio_out,
+								     sizeof audio_out /
+								     (2 * sizeof audio_out[0]));
 			unsigned n = 0;
 
 			if (out > 0)

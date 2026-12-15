@@ -40,7 +40,11 @@ public:
 
 	void generateSamples(unsigned long cycleCounter, bool doubleSpeed);
 	void resetCounter(unsigned long newCc, unsigned long oldCc, bool doubleSpeed);
-   std::size_t fillBuffer();
+	   std::size_t fillBuffer();
+  /** With deltas on, fillBuffer leaves the buffer as per-sample deltas; the
+	  * caller keeps the running sum (runningSum()) itself. */
+	void setDeltaOutput(bool on) { deltas_ = on; }
+	uint_least32_t *runningSum() { return &rsum_; }
 	void setBuffer(uint_least32_t *buf, std::size_t size) { buffer_ = buf; bufferSize_ = size; bufferPos_ = 0; }
 
 	bool isEnabled() const { return enabled_; }
@@ -87,6 +91,7 @@ private:
 	unsigned long soVol_;
 	uint_least32_t rsum_;
 	bool enabled_;
+	bool deltas_;
 
 	void accumulateChannels(unsigned long cycles);
 };
