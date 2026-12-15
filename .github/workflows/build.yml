@@ -114,8 +114,9 @@ jobs:
         run: make -C tools/host resamptest
 
       # The blipper is the FIR resampler that replaced the box-average
-      # decimator. The test checks its rate, passband, stopband, and that
-      # the output is identical for any block size the backend can hand it.
+      # decimator chain. The test checks its rate, passband, stopband, and
+      # that the output is identical for any block size the backend can
+      # hand it.
       - name: Audio blipper
         run: make -C tools/host blippertest
 
