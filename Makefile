@@ -31,7 +31,7 @@ CORE_DEFS   :=  -DVIDEO_RGB565 -DHAVE_STDINT_H \
 CORE_LIB    :=  $(TOPDIR)/third_party/gambatte/libgambatte.a
 
 BUILD       :=  build
-SOURCES     :=  source
+SOURCES     :=  source third_party/blipper
 DATA        :=  data
 INCLUDES    :=  include
 GRAPHICS    :=  gfx
