@@ -9,6 +9,12 @@
 
 #include <string.h>
 
+/* Process the input in chunks of this many samples. The blipper's
+ * blipper_push_stereo_deltas takes a frame count, and we need a stack
+ * array for the deltas. 2064 matches the backend's runFor() step size;
+ * larger blocks are split into multiple calls (state carries across). */
+#define BLIPPER_CHUNK 2064
+
 void blipper_audio_init(blipper_audio *ba)
 {
     /* The blipper's baked filter bank is for (decimation=64, taps=32).
@@ -45,26 +51,36 @@ unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *samples,
      * both from the output:
      *   sum[i]     = output[i] ^ 0x8000   (running sum after this delta)
      *   delta[i]   = sum[i] - sum[i-1]   (with sum[-1] = base_sum from prev call)
-     *   running    = sum[last]          (carried to next call) */
-    uint32_t base_sum = ba->running_sum;
-    uint32_t prev_sum = base_sum;
-    uint32_t deltas[2064];
+     *   running    = sum[last]          (carried to next call)
+     *
+     * Process in chunks so the stack delta array is bounded. */
+    uint32_t deltas[BLIPPER_CHUNK];
+    uint32_t prev_sum = ba->running_sum;
+    unsigned i = 0;
 
-    if (frames > 2064)
-        frames = 2064;
+    while (i < frames)
+    {
+        unsigned n = frames - i;
+        if (n > BLIPPER_CHUNK)
+            n = BLIPPER_CHUNK;
 
-    for (unsigned i = 0; i < frames; i++) {
-        uint32_t sum = samples[i] ^ 0x8000;
-        deltas[i] = sum - prev_sum;
-        prev_sum = sum;
+        for (unsigned j = 0; j < n; j++)
+        {
+            uint32_t sum = samples[i + j] ^ 0x8000;
+            deltas[j] = sum - prev_sum;
+            prev_sum = sum;
+        }
+
+        /* The blipper starts with ba->running_sum (the running sum
+         * before the first delta of this chunk) and updates it to the
+         * running sum after the last delta. Do NOT overwrite it with
+         * prev_sum before the call — that would skip the accumulation. */
+
+        /* Push the deltas into the blipper pair. */
+        blipper_push_stereo_deltas(left, diff, deltas, n, &ba->running_sum);
+
+        i += n;
     }
-
-    ba->running_sum = prev_sum;
-
-    /* Push the deltas into the blipper pair. The blipper reconstructs the
-     * sample values from running_sum + deltas, computes per-channel deltas,
-     * and filters them. */
-    blipper_push_stereo_deltas(left, diff, deltas, frames, &ba->running_sum);
 
     /* Read out what's available, up to the requested frame count. */
     unsigned avail = blipper_read_avail(left);
