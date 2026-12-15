@@ -7,9 +7,19 @@
  * job, and this file exists mostly to do that properly:
  *
  *   emulator: 548 stereo samples per emulated frame at 32768 Hz
+ *        -> drift-correction resampler (±0.5%, integer Hermite cubic)
+ *        -> pitch-preserving time stretch (TSM, when emulation is slow)
  *        -> software FIFO (4096 frames, ~125 ms of slack)
  *        -> 1024-frame blocks (31.25 ms), submitted just before the previous
  *           block ends
+ *
+ * The resampler and TSM are ported from BreadBox. The resampler only corrects
+ * the slow drift between the emulator's production rate and the CSND playback
+ * rate (±0.5%), so it is almost always in its fast-copy path — no
+ * interpolation, no quality loss. When the emulator falls behind by more than
+ * that, the TSM repeats matched audio segments to make up the time without
+ * changing pitch. This is fundamentally different from resampling the audio
+ * to stretch it, which lowers the pitch and degrades the signal.
  *
  * A CSND channel is mono. Its 32-bit volume word holds a left and a right
  * volume for the *same* sample, so a stereo stream needs two channels, one per
@@ -47,7 +57,8 @@
 
 #include "gb3ds.h"
 #include "log.h"
-#include "resamp.h"
+#include "audio_resample.h"
+#include "audio_tsm.h"
 
 /* CSND wants the sample rate as an integer and resamples on its own.
  * Gambatte delivers 32768 Hz, which is what the channels are opened at. */
@@ -120,6 +131,9 @@
 static s16 *fifo;          /* ring buffer, FIFO_SAMPLES stereo frames */
 static unsigned fifo_head, fifo_tail;
 
+/* Temporary buffer for deinterleaving one block before splitting to ears. */
+static s16 staged[BLOCK_SAMPLES * 2];
+
 /* One linear (DSP-visible) buffer per slot and ear, and the channel it plays
  * on. In mono mode only ear 0 is allocated and used. */
 static s16 *blocks[SLOTS][EARS];
@@ -132,6 +146,7 @@ static bool enabled = true;
 static u64 next_start;
 static bool scheduled;
 static int slot_next;
+static bool stream_dropped;   /* the underrun path flagged a resync */
 
 /* Smoothed csndPlaySound() round trip, smoothed lateness of the frame loop, and
  * the sum of the two - the amount by which a block is submitted early. */
@@ -144,27 +159,14 @@ static u64 margin;      /* cmd_ticks + late_max + MARGIN_BIAS     */
 static u64 last_submit;
 static bool have_last;
 
-/* Production-rate measurement: how many frames the emulator is actually ready
- * to hand over per wall-clock second. 32768 is the answer on a console running
- * at 59.7275 fps; anything else is a console that cannot quite keep up, and the
- * resampler has to follow the game rather than the nominal rate. Counted in
- * input frames (the caller's frames are stretched by `last_step`, so they are
- * converted back before being counted), and smoothed over a couple of windows
- * with the same 7/8 filter as the service call timing. */
-#define RATE_WINDOW (SYSCLOCK_ARM11 / 4) /* 0.25 s */
-/* Longer than any frame the loop intends to take: a gap this big is a stall,
- * not a frame rate. See measure_rate(). */
-#define RATE_STALL  (SYSCLOCK_ARM11 / 10) /* 100 ms */
-static u64      rate_start;
-static u64      rate_last;   /* previous call: one per emulated frame     */
-static unsigned rate_frames;
-static int64_t  rate_frac;   /* 16.16 leftover from the conversion below */
-static int32_t  rate_q16 = RESAMP_UNITY;
-static int32_t  last_step = RESAMP_UNITY;
-static bool     stream_dropped;
+/* Resampler and TSM state (ported from BreadBox). */
+static audio_resampler rs;
+static audio_tsm tsm;
+static u64 last_write_tick;
 
-/* Staging area for the frame that comes out of the FIFO, interleaved. */
-static s16 staged[BLOCK_SAMPLES * 2];
+/* Smoothed queue level, in frames. File scope so the log can print it. */
+static double avg_queue;
+static float peak_stretch;   /* highest stretch share seen this session */
 
 /* Counters. Cumulative, so a report says what happened over the session. */
 static unsigned stat_blocks;
@@ -547,6 +549,7 @@ bool audio_init(void)
 	csnd_ok = false;
 	scheduled = false;
 	slot_next = 0;
+	stream_dropped = false;
 	cmd_ticks = late_max = margin = 0;
 	last_submit = 0;
 	have_last = false;
@@ -557,13 +560,11 @@ bool audio_init(void)
 	stat_stalled = 0;
 	stat_worst_late = 0;
 
-	rate_start = 0;
-	rate_last = 0;
-	rate_frames = 0;
-	rate_frac = 0;
-	rate_q16 = RESAMP_UNITY;
-	last_step = RESAMP_UNITY;
-	stream_dropped = false;
+	memset(&rs, 0, sizeof(rs));
+	audio_tsm_reset(&tsm);
+	last_write_tick = 0;
+	avg_queue = LEVEL_TARGET;
+	peak_stretch = 0.0f;
 
 	/* Sound is a nice-to-have: if CSND will not start, keep emulating. */
 	Result rc = csndInit();
@@ -581,7 +582,7 @@ bool audio_init(void)
 	 * channel per slot and mix down to mono: wrong stereo image, right pitch
 	 * and right timing. */
 	int ch[SLOTS * EARS];
-	
+
 	/* Check if mono is forced in config for performance */
 	bool want_stereo = !g_cfg.audio_mono;
 	stereo = want_stereo && pick_channels(SLOTS * EARS, ch);
@@ -615,7 +616,6 @@ bool audio_init(void)
 
 	csnd_ok = true;
 	next_start = svcGetSystemTick();
-	(void)audio_rate_step(); /* clears the smoothed level for the new stream */
 
 	log_line("audio: %u Hz, %s, %d ms blocks, channels %d/%d/%d/%d",
 		 OUT_RATE, stereo ? "stereo" : "mono (not enough channels)",
@@ -647,6 +647,13 @@ void audio_exit(void)
 	fifo = NULL;
 }
 
+void audio_resampler_reset(void)
+{
+	memset(&rs, 0, sizeof(rs));
+	audio_tsm_reset(&tsm);
+	last_write_tick = 0;
+}
+
 void audio_set_enabled(bool on)
 {
 	enabled = on;
@@ -669,147 +676,81 @@ unsigned audio_queue_ms(void)
 	return (fifo_used() * 1000u) / OUT_RATE;
 }
 
-/* Frames per second the emulator is producing, in 16.16 - the feedforward term
- * of the control law. One window is 0.25 s, which is 15 emulated frames and
- * about eight sound blocks: long enough that the per-frame push pattern (548
- * and 549 samples alternately) is averaged out, short enough that a game which
- * starts to struggle is corrected within a fraction of a second. */
-static void measure_rate(u64 now)
-{
-	const u64 since = (rate_last != 0) ? now - rate_last : 0;
-
-	rate_last = now;
-
-	/* A frame that took longer than this was not a frame: the console was
-	 * in the menu, writing the log to the card, or the thread was stalled.
-	 * That time must not go into the measurement, because the measurement
-	 * is "how fast does this console produce samples", and a window that
-	 * contains a 100 ms stall answers 0.6 - which the control law then
-	 * applies as a fifth-of-an-octave pitch drop for the next half second.
-	 * The console log's `rate 0.800` entries are exactly that: all six of
-	 * them are in the reports that follow a stall or a resync. Throw the
-	 * window away and start again instead. */
-	if (since > RATE_STALL)
-	{
-		rate_start = now;
-		rate_frames = 0;
-		return;
-	}
-
-	if (rate_start == 0)
-	{
-		rate_start = now;
-		rate_frames = 0;
-		return;
-	}
-
-	const u64 span = now - rate_start;
-	if (span < RATE_WINDOW)
-		return;
-
-	/* A window holds at most a second of samples, so the 16.16 product fits
-	 * in 64 bits with room to spare. */
-	const int64_t hz_q16 = ((int64_t)rate_frames << 16) *
-			       (int64_t)SYSCLOCK_ARM11 / (int64_t)span;
-
-	/* step = produced rate / OUT_RATE, in 16.16 - the units resamp_run()
-	 * wants (input frames per output frame). */
-	/* One window of 0.25 s holds ~8200 frames, so the measurement itself
-	 * is good to a few parts in ten thousand: the smoothing only has to
-	 * take the edge off the frame pattern, not average out noise. Half-and-
-	 * half is a time constant of about 0.35 s, which is quick enough that a
-	 * game dropping from full speed to 57 fps is corrected before the
-	 * player notices, and slow enough not to chase anything. */
-	rate_q16 = (rate_q16 + (int32_t)(hz_q16 / (int64_t)OUT_RATE)) / 2;
-	rate_start = now;
-	rate_frames = 0;
-}
-
-/* See include/audio.h and include/resamp.h. Two different signals, on purpose:
+/* The full audio pipeline: drift-correction resampler, pitch-preserving TSM,
+ * then the FIFO push. Ported from BreadBox's audio_write().
  *
- *   feedforward  the measured production rate, so a console at 57 fps runs the
- *                resampler at 0.954 straight away instead of hunting for it;
- *   feedback     a heavily smoothed queue level, 1/256 per call, which at 17
- *                calls a frame is a time constant of ~15 frames - long enough
- *                that the block sawtooth is 2 % of what it is in the level.
- *
- * The old version fed the *level* to the law with a constant of 1/64 per call
- * and got the sawtooth straight through: the closed loop had as much gain at the
- * block rate as the rate error it was chasing, so it sat on its clamps and
- * wobbled the pitch by up to 5 % on a console that was running perfectly. */
-/* Smoothed queue level, in frames. File scope so the log can print it. */
-static int32_t fill_ema = -1;
-
-static int32_t fill_ema_level(void)
+ * The resampler only corrects ±0.5% drift. When the emulator falls behind by
+ * more than that, the TSM repeats matched audio segments to make up the time
+ * without changing pitch. At full speed, the resampler is in its fast-copy
+ * path (no interpolation) and the TSM passes audio through unchanged. */
+void audio_write_frames(const int16_t *stereo, unsigned frames)
 {
-	return (fill_ema < 0) ? 0 : fill_ema;
-}
-
-int32_t audio_rate_step(void)
-{
-	if (!enabled || !csnd_ok || fifo == NULL)
-	{
-		fill_ema = -1;
-		rate_start = 0;
-		rate_frames = 0;
-		rate_frac = 0;
-		rate_q16 = RESAMP_UNITY;
-		last_step = RESAMP_UNITY;
-		return RESAMP_UNITY;
-	}
-
-	measure_rate(svcGetSystemTick());
-
-	const int32_t fill = (int32_t)fifo_used();
-
-	/* While the stream is stopped - after an underrun, before the prefill
-	 * is back - the queue is empty because nothing is playing, not because
-	 * the emulator is slow. Letting the 1/256 filter crawl up from zero
-	 * made the control law see a starving queue for a second after every
-	 * resync and answer with the 20 % squeeze: `rate 0.800` in the console
-	 * log, a second of audio a fifth too fast, fourteen times a session.
-	 * Follow the queue exactly while stopped instead, so the law is right
-	 * the moment the stream starts again. */
-	if (!scheduled)
-		fill_ema = fill;
-	else
-		fill_ema = (fill_ema < 0) ? fill : fill_ema + (fill - fill_ema) / 256;
-
-	last_step = resamp_control_step(fill_ema, LEVEL_TARGET, rate_q16);
-	return last_step;
-}
-
-/* The step currently in force, for the log: reading it must not advance any of
- * the filters above. */
-int32_t audio_rate_current(void)
-{
-	return last_step;
-}
-
-/* Hand the APU's output to the hardware. `frames` stereo frames at OUT_RATE,
- * interleaved int16. The backend calls this once per emulated frame; the FIFO
- * absorbs the difference between 59.7275 and 60 Hz. */
-void audio_push_frames(const int16_t *stereo_frames, unsigned frames)
-{
-	if (!enabled || fifo == NULL || stereo_frames == NULL || frames == 0)
+	if (!enabled || fifo == NULL || stereo == NULL || frames == 0)
 		return;
 
-	/* The rate that matters is the emulator's, not the FIFO's: these frames
-	 * have already been stretched by `last_step`, so undo that to count what
-	 * the decimator produced. The remainder is carried, deliberately: a chunk
-	 * is ~32 frames, so truncating each conversion throws away up to a whole
-	 * frame per chunk, and thirty of those are 3 % - the loop then measures
-	 * itself as slow, corrects itself as slow, and settles at a permanent
-	 * pitch error. (Measured on the host before this was fixed: a console at
-	 * exactly 59.7275 fps held a step of 0.987 and a 2 % wobble.) */
-	rate_frac += (int64_t)frames * last_step;
-	rate_frames += (unsigned)(rate_frac >> 16);
-	rate_frac &= 0xFFFF;
+	static int16_t out[AUDIO_OUT * 2];
+	static int16_t stretched[AUDIO_OUT * 2];
 
-	fifo_push((const s16 *)stereo_frames, frames);
-	/* Note: audio_pump() is now called only from the idle loop in main.c,
-	 * not from here. This keeps the CSND IPC out of the frame path.
-	 * See docs/PORT-NOTES.md section 20. */
+	const u64 now = svcGetSystemTick();
+	float seconds = (last_write_tick != 0) ?
+		(float)(now - last_write_tick) / (float)SYSCLOCK_ARM11 : 0;
+	last_write_tick = now;
+
+	/* Smoothed queue level, for the control law. */
+	const unsigned q = fifo_used();
+	avg_queue += ((double)q - avg_queue) * 0.02;
+
+	const float err = (float)((avg_queue - LEVEL_TARGET) / LEVEL_TARGET);
+	const float now_frac = (float)q / (float)LEVEL_TARGET;
+	const int stretch_pct = enabled ? AUDIO_TSM_MAX : 0;
+
+	float step = audio_resample_step(&rs, err, now_frac, stretch_pct,
+						 frames, (float)OUT_RATE, seconds);
+
+	if (rs.slow > peak_stretch)
+		peak_stretch = rs.slow;
+
+	/* While stretching, the TSM takes the stretch and the resampler only
+	 * copies (its phase rounded once, < half a sample). */
+	if (rs.slow > 0) {
+		audio_tsm_speed(&tsm, (int)((1.0f - rs.slow) * step * 65536.0f + 0.5f));
+		rs.pos = (float)(int)(rs.pos + 0.5f);
+		step = 1.0f;
+	} else {
+		audio_tsm_speed(&tsm, 65536);   /* plays out what it holds, then idles */
+	}
+
+	/* The core may deliver a large batch after a worker sync; resample it in
+	 * chunks. Always feed the TSM buffer (even at full speed) so it has
+	 * history to jump back to when stretching starts. At unity speed the
+	 * TSM passes audio through unchanged but keeps its buffer filled. */
+	for (unsigned at = 0; at < frames; ) {
+		unsigned count = frames - at;
+		if (count > AUDIO_CHUNK) count = AUDIO_CHUNK;
+
+		size_t nout = audio_resample(&rs, stereo + at * 2, count, step, out);
+
+		for (size_t k = 0; k < nout; k += AUDIO_CHUNK) {
+			size_t m = nout - k < AUDIO_CHUNK ? nout - k : AUDIO_CHUNK;
+			audio_tsm_put(&tsm, out + k * 2, m);
+			size_t got;
+			while ((got = audio_tsm_get(&tsm, stretched, AUDIO_OUT)))
+				fifo_push(stretched, (unsigned)got);
+		}
+		at += count;
+	}
+}
+
+float audio_rate_current(void)
+{
+	/* The drift-correction step is 1.0 + err * 0.005. We don't track the
+	 * last computed value separately; the resampler's slow fraction tells
+	 * us whether stretching is active, and the step itself is always
+	 * within 0.5% of 1.0. For the log, report 1.0 when not stretching
+	 * and the effective rate when stretching. */
+	if (rs.slow > 0)
+		return (float)(1.0f - rs.slow);
+	return 1.0f;
 }
 
 void audio_get_stats(audio_stats *out)
@@ -831,20 +772,19 @@ void audio_get_stats(audio_stats *out)
 				(stat_overlaps ? stat_overlaps : 1) *
 				1000000ull / (u64)SYSCLOCK_ARM11);
 	out->margin_us = (int)(margin * 1000000ull / (u64)SYSCLOCK_ARM11);
-	/* The margin has three parts and only one of them is a choice: the
-	 * round trip of csndPlaySound() (cmd_us), the worst recent scheduling
-	 * lateness (track_us) and the 0.25 ms bias. The console log showed the
-	 * total pinned at the ceiling for a whole session, which could be read
-	 * as "the margin is too greedy" - it was not, or not only. This line
-	 * says which part it is. */
 	out->cmd_us = (int)(cmd_ticks * 1000000ull / (u64)SYSCLOCK_ARM11);
 	out->track_us = (int)(late_max * 1000000ull / (u64)SYSCLOCK_ARM11);
 	out->worst_late_us = (stat_worst_late == 0) ? 0 :
 		(int)(stat_worst_late * 1000000ll / (s64)SYSCLOCK_ARM11);
 	out->queue_ms = audio_queue_ms();
-	out->rate_meas_q16 = rate_q16;
-	out->fill_frames = (int)fill_ema_level();
+	/* The supply estimate: how fast the emulator is producing relative to
+	 * the output rate. 1.0 = keeping up. */
+	out->rate_meas = (rs.window_seconds > 0.001f) ?
+		(float)rs.window_frames / ((float)OUT_RATE * rs.window_seconds) : 1.0f;
+	out->fill_frames = (int)avg_queue;
 	out->fill_target = LEVEL_TARGET;
+	out->stretch_pct = peak_stretch * 100.0f;
+	out->tsm_jumps = (unsigned)tsm.jumps;
 }
 
 /* Logged every few seconds rather than every second: it is diagnostic, and it
@@ -876,29 +816,20 @@ void audio_log_stats(void)
 	audio_stats st;
 	audio_get_stats(&st);
 
-	/* Read, do not ask: audio_rate_step() advances the rate window and the
-	 * level filter, and a log line must not be part of the control loop. */
-	const int32_t step = audio_rate_current();
+	const float step = audio_rate_current();
 
-	/* `produced` is the number to read first: it is the emulator's own
-	 * production rate, measured, against the 32768 Hz the channel is opened
-	 * at. 1.000 means the console is keeping up exactly and nothing is being
-	 * resampled; 0.954 means a console running at 57 fps, and the sound being
-	 * stretched to match. The two go together with `rate`: `rate` should
-	 * equal `produced`, and either one away from 1.000 on a full-speed game
-	 * is a measurement to disbelieve rather than a fault. */
 	log_line("audio: %u blocks, holes %u (worst %.2f ms), overlap %.2f ms, "
 		 "late %u (worst %.2f ms), stalled %u, "
 		 "underruns %u, resyncs %u, dropped %u, queue %u ms, "
-		 "level %d/%d, produced %.3f, margin %.2f ms "
-		 "(cmd %.2f + late %.2f), rate %u.%03u",
+		 "level %d/%d, produced %.3f, stretch %.1f%%, tsm %u, "
+		 "margin %.2f ms (cmd %.2f + late %.2f), rate %.3f",
 		 st.blocks, st.holes, st.worst_hole_ms / 1000.0,
 		 st.overlap_us / 1000.0,
 		 st.late_blocks, st.worst_late_us / 1000.0,
 		 stat_stalled, st.underruns, st.resyncs, st.dropped,
 		 st.queue_ms, st.fill_frames, st.fill_target,
-		 (double)st.rate_meas_q16 / RESAMP_UNITY,
+		 st.rate_meas,
+		 st.stretch_pct, st.tsm_jumps,
 		 st.margin_us / 1000.0, st.cmd_us / 1000.0, st.track_us / 1000.0,
-		 (unsigned)(step / 65536),
-		 (unsigned)(((step % 65536) * 1000) / 65536));
+		 step);
 }

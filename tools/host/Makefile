@@ -42,7 +42,8 @@ CSTD    := -std=gnu11
 CXXSTD  := -std=gnu++11 -fno-exceptions -fno-rtti
 
 FRONT_C := $(ROOT)/source/video.c $(ROOT)/source/audio.c \
-           $(ROOT)/source/resamp.c $(ROOT)/source/blipper_audio.c \
+           $(ROOT)/source/audio_resample.c $(ROOT)/source/audio_tsm.c \
+           $(ROOT)/source/blipper_audio.c \
            $(ROOT)/third_party/blipper/blipper.c \
            $(ROOT)/source/palette.c $(ROOT)/source/config.c \
            $(ROOT)/source/log.c \
@@ -109,10 +110,10 @@ acid2: $(BIN)
 # stand-in CSND is only enabled for this run.
 audiotest: $(OBJDIR)/audio.o $(OBJDIR)/stub.o $(OBJDIR)/log.o \
 	   $(OBJDIR)/config.o $(OBJDIR)/palette.o $(OBJDIR)/audiotest.o \
-	   $(OBJDIR)/resamp.o $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o
+	   $(OBJDIR)/audio_resample.o $(OBJDIR)/audio_tsm.o $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o
 	$(CC) $(CFLAGS) -o gbabe-audiotest $(OBJDIR)/audio.o $(OBJDIR)/stub.o \
 		$(OBJDIR)/log.o $(OBJDIR)/config.o $(OBJDIR)/palette.o \
-		$(OBJDIR)/resamp.o $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o $(OBJDIR)/audiotest.o -lm
+		$(OBJDIR)/audio_resample.o $(OBJDIR)/audio_tsm.o $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o $(OBJDIR)/audiotest.o -lm
 	GBABE_HOST_AUDIO=1 ./gbabe-audiotest
 	@echo
 	@echo "audiotest: again with only two CSND channels (the mono fallback)"
@@ -124,10 +125,10 @@ audiotest: $(OBJDIR)/audio.o $(OBJDIR)/stub.o $(OBJDIR)/log.o \
 # not wobble. Forty seconds of wall clock, so not part of the default run.
 audiospeed: $(OBJDIR)/audio.o $(OBJDIR)/stub.o $(OBJDIR)/log.o \
 	    $(OBJDIR)/config.o $(OBJDIR)/palette.o $(OBJDIR)/audiospeed.o \
-	    $(OBJDIR)/resamp.o $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o
+	    $(OBJDIR)/audio_resample.o $(OBJDIR)/audio_tsm.o $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o
 	$(CC) $(CFLAGS) -o gbabe-audiospeed $(OBJDIR)/audio.o $(OBJDIR)/stub.o \
 		$(OBJDIR)/log.o $(OBJDIR)/config.o $(OBJDIR)/palette.o \
-		$(OBJDIR)/resamp.o $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o $(OBJDIR)/audiospeed.o -lm
+		$(OBJDIR)/audio_resample.o $(OBJDIR)/audio_tsm.o $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o $(OBJDIR)/audiospeed.o -lm
 	GBABE_HOST_AUDIO=1 ./gbabe-audiospeed
 
 # video.c on its own, plus the libctru stand-in: two frames that fit in a panel
@@ -148,9 +149,9 @@ blippertest: $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o blippertest.c
 
 # The audio rate matcher, as arithmetic: the control law and the resampler on
 # their own, with no console, no DSP and no timing in the way.
-resamptest: $(ROOT)/source/resamp.c $(ROOT)/include/resamp.h resamptest.c
+resamptest: $(ROOT)/source/audio_resample.c $(ROOT)/include/audio_resample.h resamptest.c
 	$(CC) $(CFLAGS) $(CSTD) $(DEFS) $(INCLUDE) -o gbabe-resamptest \
-		$(ROOT)/source/resamp.c resamptest.c -lm
+		$(ROOT)/source/audio_resample.c resamptest.c -lm
 	./gbabe-resamptest
 
 # The transpose, one panel pixel at a time, against a reference built from the

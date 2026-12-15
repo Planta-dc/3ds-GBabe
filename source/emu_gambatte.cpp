@@ -47,7 +47,8 @@
 #include "palette.h"
 
 #include "gambatte.h"
-#include "resamp.h"
+#include "audio_resample.h"
+#include "audio_tsm.h"
 
 /* ------------------------------------------------------------------------- */
 /* State                                                                     */
@@ -122,11 +123,9 @@ gambatte::uint_least32_t sound_buf[SOUND_BUF];
  * push/drain split; now the drain happens once per frame. */
 int16_t audio_out[549 * 2];
 
-/* After resamp, at most 549 frames; the rate matcher stretches by up to
- * 20 %, so 659 is the ceiling. */
-int16_t audio_play[659 * 2];
-
-resamp   shaper;
+/* The audio pipeline (drift-correction resampler + TSM + FIFO) lives in
+ * audio.c. The backend just hands the blipper output to audio_write_frames().
+ * See include/audio_resample.h and include/audio_tsm.h. */
 
 /* ------------------------------------------------------------------------- */
 /* Save files                                                                */
@@ -385,9 +384,9 @@ extern "C" void emu_unload(void)
 	error_pending = false;
 	memset(&info, 0, sizeof info);
 
-	/* A new game is new audio: the rate matcher must not carry a fractional
-	 * position from the old one. */
-	resamp_reset(&shaper);
+	/* A new game is new audio: the resampler and TSM must not carry a
+	 * fractional position or stretch history from the old one. */
+	audio_resampler_reset();
 }
 
 extern "C" const char *emu_load(const char *path)
@@ -514,6 +513,7 @@ extern "C" void emu_reset(void)
 	error_pending = false;
 	core->reset();
 	blipper_audio_init(&stage); /* fresh resampler state */
+	audio_resampler_reset();
 
 	/* The PSG's rsum_ persists across reset() (reset only clears the
 	 * channel state and cycle counter). Re-sync the blipper's running
@@ -640,7 +640,7 @@ extern "C" void emu_run_frame(void)
 
 	emu_ticks_ += svcGetSystemTick() - t_core_start;
 
-	/* ---- drain: one read, gain, resample, push per frame ---- */
+	/* ---- drain: one read, gain, then the full audio pipeline ---- */
 	if (audio_enabled() && total_samples > 0)
 	{
 		const u64 t_audio0 = svcGetSystemTick();
@@ -648,32 +648,17 @@ extern "C" void emu_run_frame(void)
 		const unsigned out = blipper_audio_drain(&stage, audio_out,
 							sizeof audio_out /
 							(2 * sizeof audio_out[0]));
-		unsigned n = 0;
 
+		/* The full pipeline: drift-correction resampler (±0.5%), pitch-
+		 * preserving TSM (when the emulator falls behind), then the FIFO
+		 * push. All of it lives in audio.c, ported from BreadBox. */
 		if (out > 0)
-		{
-			/* 548.6 samples a frame is only the right
-			 * number if the frame rate is right, and it is
-			 * not always: stretch or squeeze to follow the
-			 * rate the console is actually producing, so the
-			 * FIFO stays on target instead of draining into
-			 * an underrun (see include/resamp.h). */
-			resamp_set_step(&shaper, audio_rate_step());
+			audio_write_frames(audio_out, out);
 
-			n = resamp_run(&shaper, audio_out, out, audio_play,
-				       sizeof audio_play /
-				       (2 * sizeof audio_play[0]));
-		}
+		const u64 t_done = svcGetSystemTick();
 
-		const u64 t_dec = svcGetSystemTick();
-
-		audio_ticks_ += t_dec - t_audio0;
-
-		/* The FIFO copy. */
-		if (n > 0)
-			audio_push_frames(audio_play, n);
-
-		push_ticks_ += svcGetSystemTick() - t_dec;
+		audio_ticks_ += t_done - t_audio0;
+		push_ticks_ += svcGetSystemTick() - t_done;
 	}
 
 	/* The picture stays here. Putting it on the panel is the front-end's last

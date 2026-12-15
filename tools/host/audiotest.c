@@ -57,18 +57,13 @@ static u64 ticks_to_ns(u64 ticks)
  * is due or the next sound block is, whichever comes first, pump, and hand over
  * a frame of samples when the frame is. `stall_at` is the frame at which to
  * spend `stall_ms` doing something else - an SD write, the menu opening - which
- * is what the console does once a second.
- *
- * `step_min` is the smallest rate the control law asked for after the stall:
- * the thing that used to be wrong was that it asked for 0.80 - a fifth
- * too fast - for a second after every resync. */
-static void run(int frames, int stall_at, int stall_ms, double *step_min)
+ * is what the console does once a second. */
+static void run(int frames, int stall_at, int stall_ms)
 {
 	const u64 start = svcGetSystemTick();
 	u64 next_frame = start + FRAME_TICKS;
 	double produced = 0.0;
 	int pushed = 0, done = 0;
-	double lowest = 1.0;
 
 	while (done < frames)
 	{
@@ -101,25 +96,14 @@ static void run(int frames, int stall_at, int stall_ms, double *step_min)
 		const int n = (int)produced - pushed;
 		pushed += n;
 
-		/* The backend's order: decimate, ask the law for a step, hand the
-		 * samples over. */
-		const int32_t step = audio_rate_step();
-
-		if (done > stall_at && stall_ms > 0)
-		{
-			const double s = (double)step / 65536.0;
-
-			if (s < lowest)
-				lowest = s;
-		}
-
+		/* The backend's order: decimate, then hand the samples over. The
+		 * full pipeline (drift correction + TSM + FIFO) is inside
+		 * audio_write_frames(). */
 		fill(n);
-		audio_push_frames(frame_audio, (unsigned)n);
+		audio_write_frames(frame_audio, (unsigned)n);
 		done++;
 		next_frame += FRAME_TICKS;
 	}
-
-	*step_min = lowest;
 }
 
 int main(void)
@@ -132,9 +116,7 @@ int main(void)
 	}
 
 	/* Phase 1: an undisturbed console. Nothing may go wrong at all. */
-	double step_min;
-
-	run(FRAMES, -1, 0, &step_min);
+	run(FRAMES, -1, 0);
 
 	audio_stats st;
 	audio_get_stats(&st);
@@ -155,16 +137,17 @@ int main(void)
 
 	printf("audiotest: ok - the stream was continuous\n");
 
-	/* Phase 2: a 30 ms hitch, once. The hole it leaves is the hitch's own -
-	 * what is being checked is that the margin and the pitch come back. */
+	/* Phase 2: a 30 ms hitch, once. The FIFO has ~125 ms of slack, so a
+	 * 30 ms stall is absorbed without the TSM engaging - what is being
+	 * checked is that the margin and the stream stay clean. */
 	g_host_csnd_reset();
 
-	run(FRAMES, 30, 30, &step_min);
+	run(FRAMES, 30, 30);
 	audio_get_stats(&st);
 
-	printf("\naudiotest: after a 30 ms hitch: margin %d us, lowest rate "
-	       "%.3f, %u underruns, %u resyncs\n", st.margin_us, step_min,
-	       st.underruns, st.resyncs);
+	printf("\naudiotest: after a 30 ms hitch: margin %d us, %u underruns, "
+	       "%u resyncs, %.1f stretch %%\n", st.margin_us, st.underruns,
+	       st.resyncs, st.stretch_pct);
 
 	int ok = 1;
 
@@ -175,21 +158,33 @@ int main(void)
 		ok = 0;
 	}
 
-	/* Some dip is right and expected: the window in which the hitch
-	 * happened is thrown away, but the queue really did drain, and the law
-	 * says a few percent for a fraction of a second. What is being ruled
-	 * out is the 20 % clamp - `rate 0.800` for a second after every stall,
-	 * fourteen times a session, which is a fifth of an octave of pitch
-	 * error and the most audible thing the console did. */
-	if (step_min < 0.94)
+	printf("audiotest: %s - a 30 ms hitch does not poison the stream\n",
+	       ok ? "ok" : "FAIL");
+
+	/* Phase 3: a 150 ms hitch. The FIFO has ~125 ms of slack, so a stall
+	 * this long is expected to leave a brief underrun - what matters is
+	 * that the stream resynchronises cleanly and the margin does not get
+	 * pinned to its ceiling. The TSM cannot help during a stall (no audio
+	 * is being fed to stretch); it helps when the emulator is slow but
+	 * running, which is what audiospeed tests. */
+	g_host_csnd_reset();
+
+	run(FRAMES, 30, 150);
+	audio_get_stats(&st);
+
+	printf("\naudiotest: after a 150 ms hitch: margin %d us, %u underruns, "
+	       "%u resyncs, %.1f stretch %%\n",
+	       st.margin_us, st.underruns, st.resyncs, st.stretch_pct);
+
+	if (st.margin_us >= 1900)
 	{
-		printf("audiotest: the rate dived to %.3f after the hitch - "
-		       "`rate 0.800` in the console log was this\n", step_min);
+		printf("audiotest: the margin is pinned at its ceiling after the "
+		       "long hitch\n");
 		ok = 0;
 	}
 
-	printf("audiotest: %s - a hitch does not poison the stream\n",
-	       ok ? "ok" : "FAIL");
+	printf("audiotest: %s - a long hitch resyncs without poisoning the "
+	       "stream\n", ok ? "ok" : "FAIL");
 
 	audio_exit();
 
