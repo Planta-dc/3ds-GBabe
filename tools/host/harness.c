@@ -81,7 +81,7 @@ int main(int argc, char **argv)
 		emu_run_frame();
 
 		video_begin_frame();
-		video_draw_frame(emu_frame_buffer(), 160);
+		video_draw_frame(emu_frame_buffer(), 256);
 		video_end_frame();
 	}
 
