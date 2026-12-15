@@ -67,7 +67,10 @@ static uint32_t rng(void)
 }
 
 /* A Game Boy-ish signal: a square wave plus noise, so the accumulators see real
- * sums rather than a constant. */
+ * sums rather than a constant. Output is raw 32-bit deltas (delta output mode).
+ * The running sum carries across calls, like the PSG's rsum_ does. */
+static int32_t game_rs = 0x8000;
+
 static void gen_game(uint32_t *buf, unsigned n, unsigned *phase)
 {
 	for (unsigned i = 0; i < n; i++)
@@ -77,14 +80,17 @@ static void gen_game(uint32_t *buf, unsigned n, unsigned *phase)
 		const int16_t l = (int16_t)(sq + noise);
 		const int16_t r = (int16_t)(sq / 2 - noise);
 
-		/* The core's layout: left in the low half, right in the high. */
-		buf[i] = (uint16_t)l | ((uint32_t)(uint16_t)r << 16);
+		/* 32-bit running sum: left in low 16 bits (XOR 0x8000), right in high. */
+		int32_t rs = ((int32_t)(uint16_t)r << 16) | ((int32_t)(uint16_t)(l ^ 0x8000));
+		buf[i] = (uint32_t)(rs - game_rs);
+		game_rs = rs;
 		*phase = (*phase + 1) & 0x1FF;
 	}
 }
 
 static double tone_hz;
 static double tone_phase;
+static int32_t tone_rs = 0x8000;
 
 static void gen_tone(uint32_t *buf, unsigned n, unsigned *phase)
 {
@@ -98,16 +104,26 @@ static void gen_tone(uint32_t *buf, unsigned n, unsigned *phase)
 		if (tone_phase > 2.0 * M_PI)
 			tone_phase -= 2.0 * M_PI;
 
-		buf[i] = (uint16_t)v | ((uint32_t)(uint16_t)v << 16);
+		int32_t rs = ((int32_t)(uint16_t)v << 16) | ((int32_t)(uint16_t)(v ^ 0x8000));
+		buf[i] = (uint32_t)(rs - tone_rs);
+		tone_rs = rs;
 	}
 }
+
+static int32_t dc_rs = 0x8000;
 
 static void gen_dc(uint32_t *buf, unsigned n, unsigned *phase)
 {
 	(void)phase;
-	for (unsigned i = 0; i < n; i++)
-		buf[i] = 1234u | (1234u << 16);
+	/* DC: first sample has a non-zero delta, rest are zero. */
+	int32_t rs = ((int32_t)(uint16_t)1234 << 16) | ((int32_t)(uint16_t)(1234 ^ 0x8000));
+	buf[0] = (uint32_t)(rs - dc_rs);
+	dc_rs = rs;
+	for (unsigned i = 1; i < n; i++)
+		buf[i] = 0;
 }
+
+static int32_t square_rs = 0x8000;
 
 static void gen_square(uint32_t *buf, unsigned n, unsigned *phase)
 {
@@ -115,7 +131,9 @@ static void gen_square(uint32_t *buf, unsigned n, unsigned *phase)
 	{
 		const int16_t v = (*phase < 256) ? 30000 : -30000;
 
-		buf[i] = (uint16_t)v | ((uint32_t)(uint16_t)v << 16);
+		int32_t rs = ((int32_t)(uint16_t)v << 16) | ((int32_t)(uint16_t)(v ^ 0x8000));
+		buf[i] = (uint32_t)(rs - square_rs);
+		square_rs = rs;
 		*phase = (*phase + 1) & 0x1FF;
 	}
 }
@@ -137,6 +155,7 @@ static unsigned run_signal(generator gen)
 	unsigned phase = 0, n_new = 0;
 
 	blipper_audio_init(&ba);
+	game_rs = tone_rs = dc_rs = square_rs = 0x8000; /* match PSG rsum_ reset */
 
 	for (int f = 0; f < FRAMES; f++)
 	{
@@ -209,6 +228,7 @@ static void check_block_sizes(void)
 
 	/* Reference: one call per frame. */
 	rng_state = 0x12345678u;
+	game_rs = 0x8000;
 	blipper_audio_init(&ba);
 	for (int f = 0; f < 4; f++)
 	{
@@ -225,6 +245,7 @@ static void check_block_sizes(void)
 		unsigned p = 0, total = 0, bad = 0;
 
 		rng_state = 0x12345678u;
+		game_rs = 0x8000;
 		blipper_audio_init(&ba);
 
 		for (int f = 0; f < 4; f++)
@@ -356,6 +377,7 @@ static void timing(void)
 	const int frames = 2000;
 
 	blipper_audio_init(&ba);
+	game_rs = 0x8000;
 	memset(in, 0, sizeof in);
 	gen_game(in, FRAME, &phase);
 
