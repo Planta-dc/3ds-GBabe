@@ -1,4 +1,4 @@
-/** Variable-rate linear resampler for the audio FIFO. MIT. */
+/** Variable-rate cubic resampler for the audio FIFO. MIT. */
 #pragma once
 
 #include <stdbool.h>
@@ -44,7 +44,7 @@ typedef struct
 {
 	int32_t step;      /* input frames per output frame, 16.16 (65536 = 1:1) */
 	int32_t pos;       /* position within the current block, 16.16           */
-	int16_t carry[2];  /* last frame of the previous block, for interpolation */
+	int16_t carry[2];  /* last frame of the previous block, for cubic     */
 	bool    started;
 } resamp;
 
