@@ -88,9 +88,13 @@ bool loaded;
 bool rendering = true;
 emu_info info;
 
-/* Where the core draws. 160*144*2 = 46 KiB, deliberately static: it is touched
- * on every line of every frame. */
-gambatte::video_pixel_t vbuf[144 * 160];
+/* Where the core draws. 256*144*2 = 72 KiB, deliberately static: it is touched
+ * on every line of every frame. BreadBox uses 256 (not 160) for the pitch:
+ * "assume there is a benefit to making this a power of 2". The PPU's
+ * setFbline() computes buf + ly * pitch as a multiply; with pitch 256 the
+ * compiler turns it into a shift, and the wider buffer keeps each row
+ * cache-line aligned. */
+gambatte::video_pixel_t vbuf[144 * 256];
 
 /* Grey-box for the error message the HUD can show. */
 char error_text[64];
@@ -455,8 +459,23 @@ extern "C" const char *emu_load(const char *path)
 	load_rtc();
 	sram_dirty = false;
 
+	/* Delta output mode: the PSG delivers raw per-sample deltas directly,
+	 * skipping the prefix-sum loop in fillBuffer(). This is the same mode
+	 * BreadBox uses - the blipper expects deltas, so the prefix-sum
+	 * computation and the wrapper's recovery of it were wasted work. */
+	core->setSoundDeltaOutput(true);
+
 	/* Initialize the blipper FIR resampler. */
 	blipper_audio_init(&stage);
+
+	/* Sync the blipper's running sum with the PSG's. The PSG's rsum_
+	 * starts at 0x8000 (preventing borrows from the high word), which
+	 * is what blipper_audio_init sets it to, so they are already in
+	 * sync. After this, the PSG updates its running sum in place across
+	 * runFor() calls, and blipper_audio_run() updates the blipper's
+	 * copy via the &ba->running_sum pointer passed to
+	 * blipper_push_stereo_deltas(). */
+	stage.running_sum = *core->soundRunningSum();
 
 	fill_info();
 	palette_set_auto_hash(info.auto_hash);
@@ -496,6 +515,11 @@ extern "C" void emu_reset(void)
 	error_pending = false;
 	core->reset();
 	blipper_audio_init(&stage); /* fresh resampler state */
+
+	/* The PSG's rsum_ persists across reset() (reset only clears the
+	 * channel state and cycle counter). Re-sync the blipper's running
+	 * sum with the PSG's so the delta stream stays aligned. */
+	stage.running_sum = *core->soundRunningSum();
 
 	/* reset() re-runs the power-on sequence, which drops the DMG palette
 	 * colours the front-end had pushed in. */
@@ -586,7 +610,7 @@ extern "C" void emu_run_frame(void)
 		unsigned samples = RUN_SAMPLES;
 		const u64 t_core = svcGetSystemTick();
 
-		long ret = core->runFor(rendering ? vbuf : NULL, 160,
+		long ret = core->runFor(rendering ? vbuf : NULL, 256,
 					sound_buf, SOUND_BUF, samples);
 		const u64 t_done = svcGetSystemTick();
 

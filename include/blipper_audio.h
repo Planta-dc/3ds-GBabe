@@ -5,10 +5,10 @@
  * Kaiser-windowed sinc FIR that BreadBox uses: 64 phases x 32 taps,
  * precomputed as a baked int16 table (third_party/blipper/blipper_filter_bank.h).
  *
- * The PSG produces prefix-summed samples (sample = (sum += delta) ^ 0x8000).
- * This module computes the raw deltas from those samples and feeds them to
- * the blipper pair (left + right-minus-left difference), which filters and
- * decimates to 32768 Hz stereo s16.
+ * The PSG is in delta output mode (setSoundDeltaOutput(true)), so the
+ * sound buffer holds raw per-sample deltas directly. This module feeds
+ * them to the blipper pair (left + right-minus-left difference), which
+ * filters and decimates to 32768 Hz stereo s16.
  *
  * Same 2097152 Hz -> 32768 Hz conversion, same output format, but with far
  * better stopband rejection than the box-average decimator. */
@@ -36,9 +36,9 @@ typedef struct
 /* Initialize / reset the blipper pair. Must be called before blipper_audio_run. */
 void blipper_audio_init(blipper_audio *ba);
 
-/* Feed `frames` per-sample deltas (the raw 32-bit words from the PSG's
- * buffer when delta output is on) and read out up to `out_frames` stereo
- * s16 samples. Returns the number of stereo frames written to `out`.
+/* Feed `frames` raw per-sample deltas (the PSG's buffer output when delta
+ * output is on) and read out up to `out_frames` stereo s16 samples.
+ * Returns the number of stereo frames written to `out`.
  * State carries across calls. */
 unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *deltas,
                            unsigned frames, int16_t *out, unsigned out_frames);

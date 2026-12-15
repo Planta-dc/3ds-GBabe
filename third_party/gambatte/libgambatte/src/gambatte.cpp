@@ -52,6 +52,9 @@ long GB::runFor(gambatte::video_pixel_t *const videoBuf, const int pitch,
 	
 	return cyclesSinceBlit < 0 ? cyclesSinceBlit : static_cast<long>(samples) - (cyclesSinceBlit >> 1);
 }
+
+void GB::setSoundDeltaOutput(bool on) { p_->cpu.mem_.setSoundDeltaOutput(on); }
+uint_least32_t *GB::soundRunningSum() { return p_->cpu.mem_.soundRunningSum(); }
    
 void GB::Priv::full_init(bool const clearSram) {
    SaveState state;

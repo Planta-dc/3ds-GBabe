@@ -348,9 +348,9 @@ int main(int argc, char **argv)
 							 * itself, before it is presented, so it
 							 * rides the transpose for free and can
 							 * never cost a present (hud.h). */
-							hud_draw((uint16_t *)px, 160);
+					hud_draw((uint16_t *)px, 256);
 
-							video_draw_frame(px, 160);
+					video_draw_frame(px, 256);
 						}
 
 						draw_ticks = video_draw_take();

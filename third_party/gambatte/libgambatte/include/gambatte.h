@@ -75,6 +75,14 @@ public:
 	  */
 	long runFor(gambatte::video_pixel_t *videoBuf, int pitch,
 			gambatte::uint_least32_t *soundBuf, std::size_t soundBufSize, unsigned &samples);
+
+	/** Deliver the sound buffer as per-sample deltas (see PSG::setDeltaOutput).
+	  * When enabled, runFor leaves the sound buffer as raw deltas instead of
+	  * prefix-summed samples, skipping the fillBuffer prefix-sum loop.
+	  * The caller is responsible for tracking the running sum via
+	  * soundRunningSum(). */
+	void setSoundDeltaOutput(bool on);
+	uint_least32_t *soundRunningSum();
 	
 	/** Reset to initial state.
 	  * Equivalent to reloading a ROM image, or turning a Game Boy Color off and on again.

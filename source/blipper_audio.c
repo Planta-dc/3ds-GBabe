@@ -35,7 +35,7 @@ void blipper_audio_init(blipper_audio *ba)
     blipper_reset(ba->difference);
 }
 
-unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *samples,
+unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *deltas,
                            unsigned frames, int16_t *out, unsigned out_frames)
 {
     blipper_t *left = ba->left;
@@ -44,18 +44,16 @@ unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *samples,
     if (left == NULL || diff == NULL)
         return 0;
 
-    /* The PSG produces prefix-summed samples: output[i] = (running_sum += delta) ^ 0x8000,
-     * where running_sum carries across calls (it is the PSG's rsum_).
+    /* The PSG is in delta output mode (setSoundDeltaOutput(true)), so
+     * the buffer already holds raw per-sample deltas. No prefix-sum
+     * recovery is needed - pass them straight to the blipper.
      *
-     * The blipper expects raw deltas and a running sum (before XOR). We recover
-     * both from the output:
-     *   sum[i]     = output[i] ^ 0x8000   (running sum after this delta)
-     *   delta[i]   = sum[i] - sum[i-1]   (with sum[-1] = base_sum from prev call)
-     *   running    = sum[last]          (carried to next call)
+     * The running sum (before XOR) is tracked by the PSG itself and
+     * exposed via GB::soundRunningSum(). The blipper updates it in
+     * place across calls.
      *
      * Process in chunks so the stack delta array is bounded. */
-    uint32_t deltas[BLIPPER_CHUNK];
-    uint32_t prev_sum = ba->running_sum;
+    uint32_t chunk[BLIPPER_CHUNK];
     unsigned i = 0;
 
     while (i < frames)
@@ -64,20 +62,12 @@ unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *samples,
         if (n > BLIPPER_CHUNK)
             n = BLIPPER_CHUNK;
 
-        for (unsigned j = 0; j < n; j++)
-        {
-            uint32_t sum = samples[i + j] ^ 0x8000;
-            deltas[j] = sum - prev_sum;
-            prev_sum = sum;
-        }
+        memcpy(chunk, deltas + i, n * sizeof(uint32_t));
 
         /* The blipper starts with ba->running_sum (the running sum
          * before the first delta of this chunk) and updates it to the
-         * running sum after the last delta. Do NOT overwrite it with
-         * prev_sum before the call — that would skip the accumulation. */
-
-        /* Push the deltas into the blipper pair. */
-        blipper_push_stereo_deltas(left, diff, deltas, n, &ba->running_sum);
+         * running sum after the last delta. */
+        blipper_push_stereo_deltas(left, diff, chunk, n, &ba->running_sum);
 
         i += n;
     }
