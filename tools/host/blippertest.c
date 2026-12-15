@@ -275,10 +275,11 @@ static void check_passband(void)
 	static const double freqs[] = { 440.0, 1000.0, 5000.0, 8000.0, 12000.0 };
 	int ok = 1;
 
-	/* The blipper's designed gain: the filter bank and leaky integrator
-	 * introduce a consistent attenuation of about -8.5 dB. The passband
-	 * should be flat (within 1 dB of that) up to the corner. */
-	const double nominal = -8.5;
+	/* The blipper's designed gain is about -8.5 dB, but blipper_audio_run
+	 * compensates it with a x2.66 gain stage, so the passband comes out
+	 * near unity. The passband should be flat (within 1 dB of 0) up to
+	 * the corner. */
+	const double nominal = 0.0;
 
 	for (size_t i = 0; i < sizeof freqs / sizeof freqs[0]; i++)
 	{
@@ -332,10 +333,10 @@ static void check_full_scale(void)
 	}
 
 	printf("+-30000 square in, %d..%d out\n", (int)trough, (int)peak);
-	/* The blipper's -8.5 dB gain means a 30000 square comes out around
-	 * 11400. The test checks it keeps its level and does not wrap. */
+	/* With gain compensation (x2.66), a 30000 square comes out around
+	 * 30000. The test checks it keeps its level and does not wrap. */
 	check("a full-scale square keeps its level and does not wrap",
-	      peak > 8000 && trough < -8000 && peak < 20000 && trough > -20000);
+	      peak > 20000 && trough < -20000 && peak <= 32767 && trough >= -32768);
 }
 
 static double now_ms(void)

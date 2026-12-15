@@ -90,5 +90,33 @@ unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *samples,
     if (avail > 0)
         blipper_read_stereo(left, diff, out, avail);
 
+    /* Compensate the blipper's designed -8.5 dB passband gain. The
+     * baked filter bank was designed for gambatte-libretro's audio
+     * callback, which has its own gain stage downstream. 3ds-GBabe
+     * feeds the output straight to CSND at 16-bit, so without
+     * compensation the signal sits ~8.5 dB below where the previous
+     * decimator chain left it - close enough to the 16-bit quantization
+     * floor that the noise is audible as static.
+     *
+     * +8.5 dB = gain x 2.66. Saturating to int16: the blipper's own
+     * output is already clamped, and a full-scale input produces
+     * ~±11500, so x2.66 gives ~±30600, within range. */
+    for (unsigned i = 0; i < avail; i++)
+    {
+        int32_t l = (int32_t)out[i * 2];
+        int32_t r = (int32_t)out[i * 2 + 1];
+
+        l = l * 266 / 100;
+        r = r * 266 / 100;
+
+        if (l > 32767) l = 32767;
+        else if (l < -32768) l = -32768;
+        if (r > 32767) r = 32767;
+        else if (r < -32768) r = -32768;
+
+        out[i * 2]     = (int16_t)l;
+        out[i * 2 + 1] = (int16_t)r;
+    }
+
     return avail;
 }
