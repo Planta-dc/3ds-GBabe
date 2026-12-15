@@ -52,8 +52,10 @@ void blipper_audio_push(blipper_audio *ba, const uint32_t *deltas,
      * exposed via GB::soundRunningSum(). The blipper updates it in
      * place across calls.
      *
-     * Process in chunks so the stack delta array is bounded. */
-    uint32_t chunk[BLIPPER_CHUNK];
+     * `deltas` is the caller's contiguous buffer (sound_buf from
+     * runFor()), so no copy is needed. The blipper reads it in place.
+     * Process in chunks only because blipper_push_stereo_deltas has
+     * a per-call limit; the pointer advances instead of copying. */
     unsigned i = 0;
 
     while (i < frames)
@@ -62,12 +64,11 @@ void blipper_audio_push(blipper_audio *ba, const uint32_t *deltas,
         if (n > BLIPPER_CHUNK)
             n = BLIPPER_CHUNK;
 
-        memcpy(chunk, deltas + i, n * sizeof(uint32_t));
-
         /* The blipper starts with ba->running_sum (the running sum
          * before the first delta of this chunk) and updates it to the
          * running sum after the last delta. */
-        blipper_push_stereo_deltas(left, diff, chunk, n, &ba->running_sum);
+        blipper_push_stereo_deltas(left, diff, deltas + i, n,
+                                   &ba->running_sum);
 
         i += n;
     }

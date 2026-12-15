@@ -605,17 +605,14 @@ extern "C" void emu_run_frame(void)
 	 * or -1 when it ran out of samples first. Ask for one frame's worth in
 	 * steps and keep whatever audio came out on the way. */
 	unsigned total_samples = 0;
+	const u64 t_core_start = svcGetSystemTick();
 
 	for (;;)
 	{
 		unsigned samples = RUN_SAMPLES;
-		const u64 t_core = svcGetSystemTick();
 
 		long ret = core->runFor(rendering ? vbuf : NULL, 256,
 					sound_buf, SOUND_BUF, samples);
-		const u64 t_done = svcGetSystemTick();
-
-		emu_ticks_ += t_done - t_core;
 
 		if (samples > SOUND_BUF)
 			samples = SOUND_BUF; /* documented to overshoot by 2064 */
@@ -624,18 +621,24 @@ extern "C" void emu_run_frame(void)
 		 * done inside the runFor() loop: no read, no gain, no resample,
 		 * no FIFO push. BreadBox does the same - push in the loop,
 		 * drain once after. The per-chunk drain was ~17 read+gain+
-		 * resample+push passes per frame; now it is one. */
+		 * resample+push passes per frame; now it is one.
+		 *
+		 * No svcGetSystemTick() per chunk: the timing is measured once
+		 * for the whole loop below. BreadBox's run loop has no timing
+		 * at all, and ~34 tick calls a frame (2 per chunk x 17) were
+		 * pure overhead for a HUD number - the calls themselves were
+		 * part of what the HUD was measuring. */
 		if (samples > 0 && audio_enabled())
 		{
 			blipper_audio_push(&stage, sound_buf, samples);
 			total_samples += samples;
 		}
-		else
-			audio_ticks_ += t_done - t_core;
 
 		if (ret >= 0)
 			break;
 	}
+
+	emu_ticks_ += svcGetSystemTick() - t_core_start;
 
 	/* ---- drain: one read, gain, resample, push per frame ---- */
 	if (audio_enabled() && total_samples > 0)
