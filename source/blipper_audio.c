@@ -35,14 +35,14 @@ void blipper_audio_init(blipper_audio *ba)
     blipper_reset(ba->difference);
 }
 
-unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *deltas,
-                           unsigned frames, int16_t *out, unsigned out_frames)
+void blipper_audio_push(blipper_audio *ba, const uint32_t *deltas,
+                        unsigned frames)
 {
     blipper_t *left = ba->left;
     blipper_t *diff = ba->difference;
 
     if (left == NULL || diff == NULL)
-        return 0;
+        return;
 
     /* The PSG is in delta output mode (setSoundDeltaOutput(true)), so
      * the buffer already holds raw per-sample deltas. No prefix-sum
@@ -71,6 +71,16 @@ unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *deltas,
 
         i += n;
     }
+}
+
+unsigned blipper_audio_drain(blipper_audio *ba, int16_t *out,
+                            unsigned out_frames)
+{
+    blipper_t *left = ba->left;
+    blipper_t *diff = ba->difference;
+
+    if (left == NULL || diff == NULL)
+        return 0;
 
     /* Read out what's available, up to the requested frame count. */
     unsigned avail = blipper_read_avail(left);
@@ -109,4 +119,11 @@ unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *deltas,
     }
 
     return avail;
+}
+
+unsigned blipper_audio_run(blipper_audio *ba, const uint32_t *deltas,
+                           unsigned frames, int16_t *out, unsigned out_frames)
+{
+    blipper_audio_push(ba, deltas, frames);
+    return blipper_audio_drain(ba, out, out_frames);
 }

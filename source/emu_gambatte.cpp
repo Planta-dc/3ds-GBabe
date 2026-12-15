@@ -117,15 +117,14 @@ const unsigned RUN_SAMPLES  = 2064;
 const unsigned SOUND_BUF    = RUN_SAMPLES + 2064; /* core may overshoot      */
 gambatte::uint_least32_t sound_buf[SOUND_BUF];
 
-/* One runFor() call produces at most 4128 samples, which is 64 output frames
- * at 32768 Hz; 72 leaves room for a block that overruns. */
-int16_t audio_out[72 * 2];
+/* One frame of blipper output: 35112 / 64 = 548.6 stereo frames, so 549
+ * is the per-frame maximum. 72 was the per-chunk maximum before the
+ * push/drain split; now the drain happens once per frame. */
+int16_t audio_out[549 * 2];
 
-/* One runFor() call produces at most 4128 samples, which is 64 output frames
- * at 32768 Hz; 96 leaves room for a block that overruns, and the rate matcher
- * stretches by up to 20 % when the console is short of time, so 72 frames
- * can become 90: 96 is the round number above that. */
-int16_t audio_play[96 * 2];
+/* After resamp, at most 549 frames; the rate matcher stretches by up to
+ * 20 %, so 659 is the ceiling. */
+int16_t audio_play[659 * 2];
 
 resamp   shaper;
 
@@ -605,6 +604,8 @@ extern "C" void emu_run_frame(void)
 	/* runFor() returns the sample number at which a video frame was drawn,
 	 * or -1 when it ran out of samples first. Ask for one frame's worth in
 	 * steps and keep whatever audio came out on the way. */
+	unsigned total_samples = 0;
+
 	for (;;)
 	{
 		unsigned samples = RUN_SAMPLES;
@@ -619,49 +620,57 @@ extern "C" void emu_run_frame(void)
 		if (samples > SOUND_BUF)
 			samples = SOUND_BUF; /* documented to overshoot by 2064 */
 
-		/* The blipper resampler (FIR) and the resampling, then the
-		 * hand-over to CSND as two separate figures. It only runs
-		 * when the sound is actually wanted. */
+		/* Push deltas into the blipper. This is the only audio work
+		 * done inside the runFor() loop: no read, no gain, no resample,
+		 * no FIFO push. BreadBox does the same - push in the loop,
+		 * drain once after. The per-chunk drain was ~17 read+gain+
+		 * resample+push passes per frame; now it is one. */
 		if (samples > 0 && audio_enabled())
 		{
-			const unsigned out = blipper_audio_run(&stage, sound_buf,
-								     samples, audio_out,
-								     sizeof audio_out /
-								     (2 * sizeof audio_out[0]));
-			unsigned n = 0;
-
-			if (out > 0)
-			{
-				/* 548.6 samples a frame is only the right
-				 * number if the frame rate is right, and it is
-				 * not always: stretch or squeeze to follow the
-				 * rate the console is actually producing, so the
-				 * FIFO stays on target instead of draining into
-				 * an underrun (see include/resamp.h). */
-				resamp_set_step(&shaper, audio_rate_step());
-
-				n = resamp_run(&shaper, audio_out, out, audio_play,
-					       sizeof audio_play /
-					       (2 * sizeof audio_play[0]));
-			}
-
-			const u64 t_dec = svcGetSystemTick();
-
-			audio_ticks_ += t_dec - t_done;
-
-			/* The FIFO copy and, every other frame, the
-			 * csndPlaySound() service call: a different animal
-			 * from the arithmetic, and logged apart. */
-			if (n > 0)
-				audio_push_frames(audio_play, n);
-
-			push_ticks_ += svcGetSystemTick() - t_dec;
+			blipper_audio_push(&stage, sound_buf, samples);
+			total_samples += samples;
 		}
 		else
-			audio_ticks_ += svcGetSystemTick() - t_done;
+			audio_ticks_ += t_done - t_core;
 
 		if (ret >= 0)
 			break;
+	}
+
+	/* ---- drain: one read, gain, resample, push per frame ---- */
+	if (audio_enabled() && total_samples > 0)
+	{
+		const u64 t_audio0 = svcGetSystemTick();
+
+		const unsigned out = blipper_audio_drain(&stage, audio_out,
+							sizeof audio_out /
+							(2 * sizeof audio_out[0]));
+		unsigned n = 0;
+
+		if (out > 0)
+		{
+			/* 548.6 samples a frame is only the right
+			 * number if the frame rate is right, and it is
+			 * not always: stretch or squeeze to follow the
+			 * rate the console is actually producing, so the
+			 * FIFO stays on target instead of draining into
+			 * an underrun (see include/resamp.h). */
+			resamp_set_step(&shaper, audio_rate_step());
+
+			n = resamp_run(&shaper, audio_out, out, audio_play,
+				       sizeof audio_play /
+				       (2 * sizeof audio_play[0]));
+		}
+
+		const u64 t_dec = svcGetSystemTick();
+
+		audio_ticks_ += t_dec - t_audio0;
+
+		/* The FIFO copy. */
+		if (n > 0)
+			audio_push_frames(audio_play, n);
+
+		push_ticks_ += svcGetSystemTick() - t_dec;
 	}
 
 	/* The picture stays here. Putting it on the panel is the front-end's last
