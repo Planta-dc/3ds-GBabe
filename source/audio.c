@@ -61,6 +61,13 @@
 /* CSND wants the sample rate as an integer and resamples on its own.
  * Gambatte delivers 32768 Hz, which is what the channels are opened at. */
 #define OUT_RATE        GBABE_AUDIO_RATE
+/* The CSND sample-timer clock. The 16-bit timer that sets the playback rate
+ * is a divider on this clock, so a requested rate rarely divides exactly and
+ * the channel plays at CSND_CLOCK / timer, not at the requested rate. The
+ * play position is reckoned from the clock (see csnd_played), so it must use
+ * the rate the hardware actually plays at, or the write position drifts out
+ * of step with the real play position and the ring silently runs dry. */
+#define CSND_CLOCK      67027964.0
 /* Ring buffer per channel, in frames. ~186 ms of slack at 32768 Hz. A power
  * of two so it wraps with a mask and can be copied in at most two runs. */
 #define RING            8192u
@@ -86,6 +93,7 @@ static s16 *ring_l, *ring_r;
 static unsigned write_pos;
 static u64 csnd_t0;
 static u64 pause_t;
+static double csnd_rate;      /* the rate a channel really plays at, Hz */
 static int chn_l, chn_r;
 static bool stereo = true;
 static bool csnd_ok;
@@ -111,12 +119,28 @@ static unsigned stat_dropped;
 /* CSND ring                                                                 */
 /* ------------------------------------------------------------------------- */
 
+/* The rate a channel really plays at for a requested rate. The CSND sample
+ * timer is a 16-bit divider on CSND_CLOCK, so the hardware plays at
+ * CSND_CLOCK / timer, which is not the requested rate unless it divides
+ * exactly. The play position is reckoned from the clock, so it must use this
+ * real rate, not the requested one: using the requested rate lets the write
+ * position drift out of step with the real play position, and the ring runs
+ * dry silently (the estimate still thinks there is queue, so no underrun is
+ * counted) - the audio mutes after a while. */
+static double csnd_real_rate(u32 rate)
+{
+	u32 timer = CSND_TIMER(rate);
+	if (timer < 0x0042) timer = 0x0042;
+	else if (timer > 0xFFFF) timer = 0xFFFF;
+	return CSND_CLOCK / (double)timer;
+}
+
 /* Frames that should have played by now, reckoned from the clock. The clock
  * stands still while the stream is paused. */
 static u64 csnd_played(void)
 {
 	u64 t = pause_t ? pause_t : svcGetSystemTick();
-	return (u64)((double)(t - csnd_t0) * (double)OUT_RATE /
+	return (u64)((double)(t - csnd_t0) * csnd_rate /
 		     (double)SYSCLOCK_ARM11);
 }
 
@@ -271,6 +295,7 @@ static bool csnd_start(void)
 	}
 
 	csndExecCmds(true);
+	csnd_rate = csnd_real_rate(OUT_RATE);
 	csnd_t0 = svcGetSystemTick();
 	pause_t = 0;
 	write_pos = TARGET_QUEUE;   /* a cushion of silence ahead of the player */
@@ -523,6 +548,27 @@ void audio_write_frames(const int16_t *stereo, unsigned frames)
 		stream_dropped = false;
 	}
 }
+
+#ifdef GBABE_HOST_TESTS
+/* Host-only diagnostic: copy `frames` stereo frames of the ring starting at
+ * the play position - the audio the CSND is actually playing right now.
+ * NOT part of the 3DS build. */
+void audio_debug_ring(int16_t *out, unsigned frames)
+{
+	if (!csnd_ok)
+		return;
+
+	const unsigned played = (unsigned)csnd_played();
+	const unsigned at = played & (RING - 1);
+
+	for (unsigned i = 0; i < frames; i++)
+	{
+		const unsigned p = (at + i) & (RING - 1);
+		out[i * 2]     = ring_l[p];
+		out[i * 2 + 1] = ring_r[p];
+	}
+}
+#endif
 
 float audio_rate_current(void)
 {
