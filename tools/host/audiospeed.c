@@ -53,8 +53,8 @@ static int feed_frame(double speed, unsigned *pushed_in, unsigned *pushed_out,
 		if (n > CHUNK_FRAMES)
 			n = CHUNK_FRAMES;
 
-		/* The full pipeline: drift correction + TSM + FIFO, all inside
-		 * audio_write_frames(). Same order as emu_gambatte.cpp. */
+		/* The full pipeline: drift correction + TSM + ring write, all
+		 * inside audio_write_frames(). Same order as emu_gambatte.cpp. */
 		audio_write_frames(in, n);
 
 		*pushed_in += n;
@@ -104,28 +104,20 @@ static int run(double speed, int seconds)
 
 	for (unsigned f = 0; f < frames; f++)
 	{
+		/* Sleep until the next emulated frame is due. There is no audio
+		 * deadline to wake for: audio is written into the ring from the
+		 * frame, and the ring's slack absorbs the jitter. */
 		for (;;)
 		{
 			const u64 now = svcGetSystemTick();
 			if (now >= next_frame)
 				break;
-
-			u64 wake = next_frame;
-			const u64 audio_at = audio_next_deadline();
-			if (audio_at != 0 && audio_at < wake)
-				wake = audio_at;
-
-			if (wake > now)
-				svcSleepThread((s64)TICKS_TO_NS(wake - now));
-			else
-				svcSleepThread(200000);
-
-			audio_pump();
+			svcSleepThread((s64)TICKS_TO_NS(next_frame - now));
 		}
 
-		/* The first seconds are the stream settling: the FIFO is filled
-		 * from empty and the rate estimate starts from 1:1. What the
-		 * player hears is the steady state, so report that separately. */
+		/* The first seconds are the stream settling: the ring is filled
+		 * from the cushion and the rate estimate starts from 1:1. What
+		 * the player hears is the steady state, so report that separately. */
 		const int steady = (f >= frames / 2);
 
 		feed_frame(speed, &pushed_in, &pushed_out,
@@ -149,25 +141,17 @@ static int run(double speed, int seconds)
 	       speed, queue_min, queue_max, ss_queue_min, ss_queue_max);
 	printf("audiospeed %.2fx: measured %.4f, stretch %.1f %%, %u TSM jumps\n",
 	       speed, st.rate_meas, st.stretch_pct / 100.0, st.tsm_jumps);
-	printf("audiospeed %.2fx: %u underruns, %u resyncs, %u dropped, "
-	       "%u late blocks\n\n",
-	       speed, st.underruns, st.resyncs, st.dropped, st.late_blocks);
+	printf("audiospeed %.2fx: %u underruns, %u resyncs, %u dropped\n\n",
+	       speed, st.underruns, st.resyncs, st.dropped);
 
 	return gaps;
 }
 
 /* The console's real trouble, isolated: after the frame's audio has been
- * pushed, the frame loop blocks waiting for the panel to hand back a buffer -
- * measured at 5.6 ms a frame in the console log - and it used to do that
- * inside gspWaitForVBlank(), where nothing can feed the sound. Any block whose
- * deadline fell inside that window was submitted late, by the wait minus the
- * margin.
- *
- * `pump` says whether the stall calls audio_pump() while it waits, which is
- * what main.c does now. Same work, same rate, same scheduling: the only
- * difference is whether the sound gets fed while the picture is being handed
- * over. */
-static int run_stall(int stall_ms, int pump)
+ * pushed, the frame loop blocks waiting for the panel to hand back a buffer.
+ * The ring holds ~94 ms at the target level, so a few milliseconds of panel
+ * wait is absorbed without the stream running dry. */
+static int run_stall(int stall_ms)
 {
 	g_host_csnd_reset();
 	audio_resampler_reset();
@@ -185,13 +169,11 @@ static int run_stall(int stall_ms, int pump)
 		return 2;
 
 	/* The frame as the console actually spends it: ~9 ms of emulation, one
-	 * runFor() chunk at a time (each chunk pushes audio, and the push is
-	 * what pumps the scheduler), then ~7 ms waiting for the panel.
+	 * runFor() chunk at a time (each chunk pushes audio), then the panel
+	 * wait.
 	 *
 	 * 17 chunks a frame of 32 and 33 output frames is 548.6 - the same
-	 * fractional count the backend produces, because a flat 33 would have
-	 * the test feed the FIFO 4 % too slowly and that would be measured as
-	 * the fault rather than the stall. */
+	 * fractional count the backend produces. */
 	const u64 frame_ticks = (u64)(SYSCLOCK_ARM11 / FULL_FPS);
 	const unsigned frames = (unsigned)(FULL_FPS * 6.0);
 	const u64 stall_ticks = (u64)stall_ms * SYSCLOCK_ARM11 / 1000u;
@@ -214,23 +196,17 @@ static int run_stall(int stall_ms, int pump)
 			unsigned want = (unsigned)owed;
 			owed -= want;
 
-			audio_write_frames(in, want); /* pumps */
+			audio_write_frames(in, want);
 
 			const u64 until = svcGetSystemTick() + chunk_ticks;
 			while ((s64)(until - svcGetSystemTick()) > 0)
 				svcSleepThread(100000);
 		}
 
-		/* The panel wait. Nothing else happens in here: no emulation,
-		 * no chunks - so nothing pumps the scheduler unless the wait
-		 * itself does. */
+		/* The panel wait. The ring plays through it. */
 		const u64 until = svcGetSystemTick() + stall_ticks;
 		while ((s64)(until - svcGetSystemTick()) > 0)
-		{
-			if (pump)
-				audio_pump();
 			svcSleepThread(100000);
-		}
 
 		next = frame_end;
 		while ((s64)(next - svcGetSystemTick()) > 0)
@@ -241,11 +217,10 @@ static int run_stall(int stall_ms, int pump)
 	audio_get_stats(&st);
 	audio_exit();
 
-	printf("audiospeed panel %d ms, %-22s %4u blocks, %4u late, %4u holes "
-	       "(%6.1f ms of silence), %u underruns, overlap %d ms, %.1f %% stretch\n",
-	       stall_ms, pump ? "pumping while it waits" : "blocking (before):",
-	       st.blocks, st.late_blocks, st.holes, st.hole_ms / 1000.0,
-	       st.underruns, st.margin_us / 1000, st.stretch_pct / 100.0);
+	printf("audiospeed panel %d ms: %4u submits, %4u underruns, %4u resyncs, "
+	       "%4u dropped, %.1f %% stretch\n",
+	       stall_ms, st.submits, st.underruns, st.resyncs, st.dropped,
+	       st.stretch_pct / 100.0);
 
 	return 0;
 }
@@ -265,9 +240,8 @@ int main(int argc, char **argv)
 	for (unsigned i = 0; i < sizeof speeds / sizeof speeds[0]; i++)
 		bad |= run(speeds[i], 4);
 
-	/* The console's own stall, both ways round. */
-	run_stall(6, 0);
-	run_stall(6, 1);
+	/* The console's own stall. */
+	run_stall(6);
 
 	return bad ? 1 : 0;
 }

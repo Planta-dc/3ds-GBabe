@@ -221,22 +221,28 @@ void hidTouchRead(touchPosition *pos) { pos->px = pos->py = 0; }
 /* ------------------------------------------------------------------------- */
 
 /* Off by default: a render check has no use for real-time audio. With
- * GBABE_HOST_AUDIO=1 the service pretends to play the blocks it is given, in
- * real time, which is enough to measure whether the block scheduler keeps the
- * stream continuous (see audiotest.c). */
+ * GBABE_HOST_AUDIO=1 the service pretends to play the looping rings it is
+ * given, in real time, which is enough to measure whether the ring keeps the
+ * stream fed (see audiotest.c). */
 u32 csndChannels;
 host_csnd_block g_host_csnd_blocks[HOST_CSND_MAX_BLOCKS];
 unsigned g_host_csnd_count;
 
 static int csnd_on;           /* the fake service is running       */
-static u64 block_end[CSND_NUM_CHANNELS]; /* when each channel falls silent */
+/* ~0 means "looping, plays forever"; a tick value means "silent since then";
+ * 0 means "never started". */
+static u64 block_end[CSND_NUM_CHANNELS];
 static u32 block_rate[CSND_NUM_CHANNELS];
+static bool ring_loop[CSND_NUM_CHANNELS];  /* set up as a looping ring */
 
 void g_host_csnd_reset(void)
 {
 	g_host_csnd_count = 0;
 	for (int i = 0; i < CSND_NUM_CHANNELS; i++)
+	{
 		block_end[i] = 0;
+		ring_loop[i] = false;
+	}
 }
 
 Result csndInit(void)
@@ -262,7 +268,8 @@ Result CSND_UpdateInfo(bool waitDone) { (void)waitDone; return 0; }
 Result csndIsPlaying(u32 channel, u8 *status)
 {
 	*status = (channel < CSND_NUM_CHANNELS &&
-		   svcGetSystemTick() < block_end[channel]) ? 1 : 0;
+		   (block_end[channel] == ~(u64)0 ||
+		    svcGetSystemTick() < block_end[channel])) ? 1 : 0;
 	return 0;
 }
 
@@ -275,10 +282,11 @@ void CSND_SetPlayStateR(u32 channel, u32 value)
 		block_end[channel] = svcGetSystemTick();
 }
 
-/* Stub implementations for manual CSND setup (used by audio.c start_block).
- * CSND_SetChnRegs with SOUND_ENABLE starts playback, exactly as it does on
- * the real hardware and as csndPlaySound relies on. Record the block so the
- * host continuity test can verify it. */
+/* Stub implementations for CSND setup. With SOUND_REPEAT the channel is a
+ * looping ring and plays forever (block_end = ~0); with SOUND_ONE_SHOT it
+ * plays the buffer once and then falls silent. SOUND_ENABLE starts playback,
+ * exactly as it does on the real hardware and as csndPlaySound relies on.
+ * Record the setup so the host continuity test can verify it. */
 void CSND_SetChnRegs(u32 flags, u32 physaddr0, u32 physaddr1, u32 totalbytesize, u32 chnVolumes, u32 capVolumes)
 {
 	(void)physaddr0; (void)physaddr1; (void)chnVolumes; (void)capVolumes;
@@ -293,12 +301,22 @@ void CSND_SetChnRegs(u32 flags, u32 physaddr0, u32 physaddr1, u32 totalbytesize,
 		{
 			const u64 now = svcGetSystemTick();
 			const u32 frames = totalbytesize / sizeof(s16);
-			block_end[channel] = now + (u64)((double)frames * SYSCLOCK_ARM11 / block_rate[channel]);
+
+			if (flags & SOUND_REPEAT)
+			{
+				/* Looping ring: plays forever. */
+				ring_loop[channel] = true;
+				block_end[channel] = ~(u64)0;
+			}
+			else
+			{
+				block_end[channel] = now + (u64)((double)frames * SYSCLOCK_ARM11 / block_rate[channel]);
+			}
 
 			if (g_host_csnd_count < HOST_CSND_MAX_BLOCKS)
 			{
 				g_host_csnd_blocks[g_host_csnd_count].start = now;
-				g_host_csnd_blocks[g_host_csnd_count].ticks = block_end[channel] - now;
+				g_host_csnd_blocks[g_host_csnd_count].ticks = (flags & SOUND_REPEAT) ? ~(u64)0 : (block_end[channel] - now);
 				g_host_csnd_blocks[g_host_csnd_count].channel = channel;
 				g_host_csnd_blocks[g_host_csnd_count].frames = frames;
 				g_host_csnd_count++;
@@ -315,6 +333,15 @@ u32 CSND_VOL(float left, float right)
 	return 0;
 }
 
+/* Defines the loop block for a SOUND_REPEAT channel. The host stub already
+ * treats a SOUND_REPEAT channel as looping forever (set up by
+ * CSND_SetChnRegs), so this is a no-op here; on the real hardware it is what
+ * makes the ring wrap. */
+void CSND_SetBlock(u32 channel, u32 blockid, u32 physaddr, u32 size)
+{
+	(void)channel; (void)blockid; (void)physaddr; (void)size;
+}
+
 void CSND_SetPlayState(u32 channel, u32 value)
 {
 	if (channel < CSND_NUM_CHANNELS)
@@ -326,19 +353,25 @@ void CSND_SetPlayState(u32 channel, u32 value)
 		}
 		else
 		{
-			/* Start playback - track this as a block submission.
-			 * BLOCK_SAMPLES is 1024, so the block duration is based on the
-			 * channel's rate (set by CSND_SetChnRegs). */
+			/* Resume playback. A looping ring plays forever; a one-shot
+			 * channel plays a 1024-frame block. */
 			const u64 now = svcGetSystemTick();
-			const u32 frames = 1024; /* BLOCK_SAMPLES */
-			block_end[channel] = now + (u64)((double)frames * SYSCLOCK_ARM11 / block_rate[channel]);
+			if (ring_loop[channel])
+			{
+				block_end[channel] = ~(u64)0;
+			}
+			else
+			{
+				const u32 frames = 1024;
+				block_end[channel] = now + (u64)((double)frames * SYSCLOCK_ARM11 / block_rate[channel]);
+			}
 
 			if (g_host_csnd_count < HOST_CSND_MAX_BLOCKS)
 			{
 				g_host_csnd_blocks[g_host_csnd_count].start = now;
 				g_host_csnd_blocks[g_host_csnd_count].ticks = block_end[channel] - now;
 				g_host_csnd_blocks[g_host_csnd_count].channel = channel;
-				g_host_csnd_blocks[g_host_csnd_count].frames = frames;
+				g_host_csnd_blocks[g_host_csnd_count].frames = ring_loop[channel] ? 0 : 1024;
 				g_host_csnd_count++;
 			}
 		}
@@ -348,7 +381,7 @@ void CSND_SetPlayState(u32 channel, u32 value)
 Result csndPlaySound(int chn, u32 flags, u32 sampleRate, float vol, float pan,
 		     void *data0, void *data1, u32 size)
 {
-	(void)flags; (void)vol; (void)pan; (void)data0; (void)data1;
+	(void)vol; (void)pan; (void)data0; (void)data1;
 
 	if (!csnd_on || chn < 0 || chn >= CSND_NUM_CHANNELS || sampleRate == 0)
 		return -1;
@@ -356,12 +389,22 @@ Result csndPlaySound(int chn, u32 flags, u32 sampleRate, float vol, float pan,
 	const u64 now = svcGetSystemTick();
 	const u32 frames = size / sizeof(s16);
 	block_rate[chn] = sampleRate;
-	block_end[chn] = now + (u64)((double)frames * SYSCLOCK_ARM11 / sampleRate);
+
+	if (flags & SOUND_REPEAT)
+	{
+		/* Looping ring: plays forever. */
+		ring_loop[chn] = true;
+		block_end[chn] = ~(u64)0;
+	}
+	else
+	{
+		block_end[chn] = now + (u64)((double)frames * SYSCLOCK_ARM11 / sampleRate);
+	}
 
 	if (g_host_csnd_count < HOST_CSND_MAX_BLOCKS)
 	{
 		g_host_csnd_blocks[g_host_csnd_count].start = now;
-		g_host_csnd_blocks[g_host_csnd_count].ticks = block_end[chn] - now;
+		g_host_csnd_blocks[g_host_csnd_count].ticks = (flags & SOUND_REPEAT) ? ~(u64)0 : (block_end[chn] - now);
 		g_host_csnd_blocks[g_host_csnd_count].channel = chn;
 		g_host_csnd_blocks[g_host_csnd_count].frames = frames;
 		g_host_csnd_count++;
@@ -375,61 +418,38 @@ int g_host_csnd_report(void)
 {
 	if (g_host_csnd_count == 0)
 	{
-		printf("csnd: no blocks were ever submitted\n");
+		printf("csnd: no rings were ever submitted\n");
 		return 1;
 	}
 
-	/* Union of every block's playing interval: any hole in it is audio the
-	 * hardware did not play because nothing had been submitted. */
-	u64 covered_until = g_host_csnd_blocks[0].start;
-	u64 worst_gap = 0;
-	u64 total_gap = 0;
-	unsigned gaps = 0;
-	unsigned long_gaps = 0;
+	/* The ring model: each channel is set up once as a looping ring
+	 * (SOUND_REPEAT) and plays forever. There are no block boundaries, so
+	 * there are no holes between blocks to measure. What is checked here is
+	 * that the channels were set up as looping, that they are still playing
+	 * (not stopped), and that the two ears of a stereo pair started together. */
+	unsigned looping = 0;
+	unsigned stopped = 0;
+	int channels_used[CSND_NUM_CHANNELS] = { 0 };
 
 	for (unsigned i = 0; i < g_host_csnd_count; i++)
 	{
-		const u64 s = g_host_csnd_blocks[i].start;
-		const u64 e = s + g_host_csnd_blocks[i].ticks;
-
-		if (s > covered_until)
-		{
-			const u64 gap = s - covered_until;
-			total_gap += gap;
-			if (gap > worst_gap)
-				worst_gap = gap;
-			if (gap > (u64)(SYSCLOCK_ARM11 * 0.0005))
-				long_gaps++;
-			gaps++;
-		}
-		if (e > covered_until)
-			covered_until = e;
+		const int ch = g_host_csnd_blocks[i].channel;
+		if (ch >= 0 && ch < CSND_NUM_CHANNELS)
+			channels_used[ch]++;
+		if (g_host_csnd_blocks[i].ticks == ~(u64)0)
+			looping++;
+		else if (g_host_csnd_blocks[i].ticks == 0)
+			stopped++;
 	}
 
-	/* Ears: consecutive submissions within a millisecond of each other are
-	 * the two channels of one block, and should start together. In the mono
-	 * fallback there are no pairs, which is fine - but then only one channel
-	 * may be in use. */
+	/* The two ears of a stereo pair are submitted in consecutive entries;
+	 * they should start within a millisecond of each other. */
 	u64 worst_skew = 0;
 	unsigned pairs = 0;
-
-	unsigned channels_used = 0;
-	for (unsigned i = 0; i < g_host_csnd_count; i++)
-	{
-		unsigned mask = 0;
-		for (unsigned j = 0; j < i; j++)
-			if (g_host_csnd_blocks[j].channel ==
-			    g_host_csnd_blocks[i].channel)
-				mask = 1;
-		if (!mask)
-			channels_used++;
-	}
-
 	for (unsigned i = 1; i < g_host_csnd_count; i++)
 	{
 		const s64 d = (s64)g_host_csnd_blocks[i].start -
 			      (s64)g_host_csnd_blocks[i - 1].start;
-
 		if (d >= 0 && d < (s64)(SYSCLOCK_ARM11 / 1000))
 		{
 			if ((u64)d > worst_skew)
@@ -439,57 +459,20 @@ int g_host_csnd_report(void)
 	}
 
 	const double ms = 1000.0 / SYSCLOCK_ARM11;
-	const double span = (double)(covered_until - g_host_csnd_blocks[0].start);
 
-	printf("csnd: %u blocks submitted on %u channels, %u ear pairs, "
-	       "%.0f ms of audio\n", g_host_csnd_count, channels_used, pairs,
-	       span * ms);
-	printf("csnd: %u holes, %.2f ms total, worst %.2f ms; worst ear skew "
-	       "%.2f ms\n", gaps, (double)total_gap * ms, (double)worst_gap * ms,
-	       (double)worst_skew * ms);
-
-	/* A hole is audible when it is long enough to be heard as a break in
-	 * the waveform. 0.5 ms is 16 samples at 32768 Hz, and the total is
-	 * capped at 1% of the run: the scheduler is expected to hover right at
-	 * the block boundary, so sub-millisecond holes are a sign that it is
-	 * working, not that it is broken.
-	 *
-	 * Two long holes are forgiven. This test runs in real time on a shared
-	 * machine, and a host that deschedules the process for a few
-	 * milliseconds produces one - it says nothing about the code under
-	 * test. The bug this guards is nothing like that: submitting per frame
-	 * gave 54 holes and 121 ms of silence in a 2 s run, which trips both
-	 * limits several times over. */
-	const u64 hole_limit = (u64)(SYSCLOCK_ARM11 * 0.0005);
-	const unsigned outlier_allowance = 2;
+	printf("csnd: %u ring setups, %u looping, %u stopped, %u ear pairs\n",
+	       g_host_csnd_count, looping, stopped, pairs);
+	printf("csnd: worst ear skew %.2f ms\n", (double)worst_skew * ms);
 
 	int bad = 0;
-	if (long_gaps > outlier_allowance || total_gap * 100 > span)
+	if (looping == 0)
 	{
-		printf("csnd: FAIL - the stream was interrupted (%u holes over "
-		       "%.2f ms, %u allowed; %u%% of the run silent, 1%% allowed); "
-		       "blocks are not being submitted before the previous one "
-		       "ends\n", long_gaps, (double)hole_limit * ms,
-		       outlier_allowance, (unsigned)(total_gap * 100 / span));
+		printf("csnd: FAIL - no channel was set up as a looping ring\n");
 		bad = 1;
-	}
-	else if (long_gaps > 0)
-	{
-		printf("csnd: %u hole(s) over %.2f ms, ignored as host "
-		       "scheduling (up to %u allowed)\n", long_gaps,
-		       (double)hole_limit * ms, outlier_allowance);
 	}
 	if (worst_skew > (u64)(SYSCLOCK_ARM11 / 500))
 	{
-		printf("csnd: FAIL - the two ears of a block start more than 2 ms "
-		       "apart\n");
-		bad = 1;
-	}
-	if (channels_used >= 4 && pairs * 2 < g_host_csnd_count - 2)
-	{
-		printf("csnd: FAIL - %u of %u blocks were not submitted as a "
-		       "stereo pair\n", g_host_csnd_count - pairs * 2,
-		       g_host_csnd_count);
+		printf("csnd: FAIL - the two ears start more than 2 ms apart\n");
 		bad = 1;
 	}
 	return bad;

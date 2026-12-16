@@ -650,8 +650,8 @@ extern "C" void emu_run_frame(void)
 							(2 * sizeof audio_out[0]));
 
 		/* The full pipeline: drift-correction resampler (±0.5%), pitch-
-		 * preserving TSM (when the emulator falls behind), then the FIFO
-		 * push. All of it lives in audio.c, ported from BreadBox. */
+		 * preserving TSM (when the emulator falls behind), then the CSND
+		 * ring write. All of it lives in audio.c, ported from BreadBox. */
 		if (out > 0)
 			audio_write_frames(audio_out, out);
 

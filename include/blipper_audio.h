@@ -44,9 +44,13 @@ void blipper_audio_init(blipper_audio *ba);
 void blipper_audio_push(blipper_audio *ba, const uint32_t *deltas,
                         unsigned frames);
 
-/* Read out up to `out_frames` stereo s16 samples from the blipper pair,
- * apply gain compensation, and return the number of stereo frames written
- * to `out`. Call after blipper_audio_push(). State carries across calls. */
+/* Read out up to `out_frames` stereo s16 samples from the blipper pair and
+ * return the number of stereo frames written to `out`. The blipper's
+ * designed passband gain (~-8.5 dB) is left as-is: it is the intended output
+ * level of the 64:1 decimating FIR and is what every reference implementation
+ * (gambate-libretro, RetroArch, BreadBox) plays directly. No gain stage is
+ * applied here - compensating it would clip a full-scale Game Boy square.
+ * Call after blipper_audio_push(). State carries across calls. */
 unsigned blipper_audio_drain(blipper_audio *ba, int16_t *out,
                              unsigned out_frames);
 

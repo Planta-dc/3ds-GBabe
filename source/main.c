@@ -277,11 +277,12 @@ int main(int argc, char **argv)
 			if (want_audio != audio_enabled())
 				audio_set_enabled(want_audio);
 
-			/* Idle until the next emulated frame is due - or until a
-			 * sound block has to be submitted, whichever comes first.
-			 * Submitting blocks only at frame boundaries leaves a gap
-			 * of up to 16.7 ms in the audio every 31 ms, which is
-			 * audible as a 32 Hz stutter. */
+			/* Idle until the next emulated frame is due. Audio is
+			 * written straight into the CSND ring buffers from
+			 * audio_write_frames() (called when a frame is emulated),
+			 * so there is no separate block-submission deadline to
+			 * wake for: the ring's own ~186 ms of slack absorbs the
+			 * jitter between frames. */
 			if (!frame_due())
 			{
 				u64 now = svcGetSystemTick();
@@ -291,18 +292,18 @@ int main(int argc, char **argv)
 				 * arithmetic is in pace.h, where the host tests
 				 * it (a deadline in the past must not spin the
 				 * loop, and a pending swap must not delay a
-				 * frame). */
+				 * frame). No audio deadline: the ring is fed
+				 * from the frame, not on its own schedule. */
 				const u64 wake = pace_wake(now, pace.next,
-							   audio_next_deadline(),
-							   video_swap_pending(),
-							   FRAME_TICKS);
+							       0,
+							       video_swap_pending(),
+							       FRAME_TICKS);
 
 				if (wake > now)
 					svcSleepThread(TICKS_TO_NS(wake - now));
 				else
 					svcSleepThread(200000); /* 0.2 ms */
 
-				audio_pump();
 				continue;
 			}
 
@@ -433,11 +434,10 @@ int main(int argc, char **argv)
 				audio_log_stats();
 
 				/* The log write above is an SD card operation, and
-				 * on a slow card it is milliseconds - a dead window
-				 * for the sound in the middle of every frame that
-				 * had something to write. One pump before and one
-				 * after is enough to keep the deadline inside it. */
-				audio_pump();
+				 * on a slow card it is milliseconds. The CSND ring
+				 * holds ~186 ms of audio, so it plays through the
+				 * window without a deadline to meet: there is no
+				 * pump to run here. */
 
 				const u64 t_audio = svcGetSystemTick();
 

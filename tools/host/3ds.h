@@ -207,6 +207,7 @@ Result csndExecCmds(bool waitDone);
 
 void   CSND_SetPlayStateR(u32 channel, u32 value);
 void   CSND_SetChnRegs(u32 flags, u32 physaddr0, u32 physaddr1, u32 totalbytesize, u32 chnVolumes, u32 capVolumes);
+void   CSND_SetBlock(u32 channel, u32 blockid, u32 physaddr, u32 size);
 u32    CSND_VOL(float left, float right);
 void   CSND_SetPlayState(u32 channel, u32 value);
 Result csndPlaySound(int chn, u32 flags, u32 sampleRate, float vol, float pan,
