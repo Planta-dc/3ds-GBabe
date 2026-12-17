@@ -33,15 +33,17 @@ class PSG {
 public:
 	PSG();
 	void init(bool cgb);
-	void reset();
+	void reset(unsigned long divider, bool doubleSpeed);
+	void resetDivider(unsigned long divider, bool doubleSpeed);
+	void setDividerPhase(unsigned long divider, bool doubleSpeed);
 	void setStatePtrs(SaveState &state);
 	void saveState(SaveState &state);
 	void loadState(SaveState const &state);
 
 	void generateSamples(unsigned long cycleCounter, bool doubleSpeed);
 	void resetCounter(unsigned long newCc, unsigned long oldCc, bool doubleSpeed);
-	   std::size_t fillBuffer();
-  /** With deltas on, fillBuffer leaves the buffer as per-sample deltas; the
+   std::size_t fillBuffer();
+	/** With deltas on, fillBuffer leaves the buffer as per-sample deltas; the
 	  * caller keeps the running sum (runningSum()) itself. */
 	void setDeltaOutput(bool on) { deltas_ = on; }
 	uint_least32_t *runningSum() { return &rsum_; }
@@ -77,6 +79,9 @@ public:
 	void setSoVolume(unsigned nr50);
 	void mapSo(unsigned nr51);
 	unsigned getStatus() const;
+	// CGB PCM registers tap the digital samples before output routing and volume.
+	unsigned pcm12() { return ch1_.pcmSample() | (ch2_.pcmSample() << 4); }
+	unsigned pcm34() { return ch3_.pcmSample() | (ch4_.pcmSample() << 4); }
 
 private:
 	Channel1 ch1_;
@@ -87,11 +92,15 @@ private:
 	std::size_t bufferSize_;
 	std::size_t bufferPos_;
 	unsigned long lastUpdate_;
-	unsigned long cycleCounter_;
 	unsigned long soVol_;
 	uint_least32_t rsum_;
 	bool enabled_;
 	bool deltas_;
+	bool cgb_;
+	unsigned noiseDivPhase_;
+	unsigned noiseDivStep_;
+
+	void clockNoiseDivider();
 
 	void accumulateChannels(unsigned long cycles);
 };

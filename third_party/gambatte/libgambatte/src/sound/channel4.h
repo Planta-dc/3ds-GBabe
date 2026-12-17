@@ -22,6 +22,7 @@
 #include "envelope_unit.h"
 #include "gbint.h"
 #include "length_counter.h"
+#include "block_average.h"
 #include "master_disabler.h"
 #include "static_output_tester.h"
 
@@ -36,9 +37,16 @@ public:
 	void setNr2(unsigned data);
 	void setNr3(unsigned data) { lfsr_.nr3Change(data, cycleCounter_); }
 	void setNr4(unsigned data);
+	void clockEnvelope();
+	unsigned envelopeClocks() const { return envelopeClocks_; }
+	void setEnvelopeClocks(unsigned clocks);
+	void init(bool cgb) { dividerEnvelope_ = cgb; }
 	void setSo(unsigned long soMask);
 	bool isActive() const { return master_; }
-	void update(uint_least32_t *buf, unsigned long soBaseVol, unsigned long cc, unsigned long end);
+	unsigned pcmSample() {
+		return master_ && lfsr_.isHighState(cycleCounter_) ? envelopeUnit_.getVolume() : 0;
+	}
+	void update(uint_least32_t *buf, unsigned long soBaseVol, unsigned long cycles);
 	void reset();
 	void saveState(SaveState &state);
 	void loadState(SaveState const &state);
@@ -48,8 +56,18 @@ private:
 	public:
 		Lfsr();
 		virtual void event();
+		uint_least32_t *render(uint_least32_t *buf, unsigned long low, unsigned long high,
+		                    unsigned long until, unsigned long &clock, unsigned long &previous);
+		uint_least32_t *renderBinned(uint_least32_t *buf, unsigned long outBase, long vHigh,
+		                    unsigned long until, unsigned long &clock, unsigned long &previous, BlockAverage &average);
+		bool ultrasonic() const;
 		virtual void resetCounters(unsigned long oldCc);
 		bool isHighState() const { return ~reg_ & 1; }
+		bool isHighState(unsigned long cc) {
+			if (counter_ == counter_disabled)
+				updateBackupCounter(cc);
+			return isHighState();
+		}
 		void nr3Change(unsigned newNr3, unsigned long cc);
 		void nr4Init(unsigned long cc);
 		void reset(unsigned long cc);
@@ -88,7 +106,11 @@ private:
 	unsigned long cycleCounter_;
 	unsigned long soMask_;
 	unsigned long prevOut_;
+	BlockAverage noiseAverage_;
 	unsigned char nr4_;
+	unsigned char envelopeClocks_;
+	unsigned char nr2_;
+	bool dividerEnvelope_;
 	bool master_;
 
 	void setEvent();

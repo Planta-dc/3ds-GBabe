@@ -358,19 +358,8 @@ unsigned long Memory::event(unsigned long cc) {
 			intreq_.setEventTime<intevent_unhalt>(disabled_time);
 		}
 
-		if (ime()) {
-			unsigned const pendingIrqs = intreq_.pendingIrqs();
-			unsigned const n = pendingIrqs & -pendingIrqs;
-			unsigned address;
-			if (n <= 4) {
-				static unsigned char const lut[] = { 0x40, 0x48, 0x48, 0x50 };
-				address = lut[n-1];
-			} else
-				address = 0x50 + n;
-
-			intreq_.ackIrq(n);
-			cc = interrupter_.interrupt(address, cc, *this);
-		}
+		if (ime() && intreq_.pendingIrqs())
+			cc = interrupter_.interrupt(cc, *this, intreq_);
 
 		break;
 	}
@@ -387,6 +376,7 @@ unsigned long Memory::stop(unsigned long cc) {
       psg_.generateSamples(cc, is_doublespeed);
       lcd_.speedChange(cc);
       ioamhram_[0x14D] ^= 0x81;
+      psg_.setDividerPhase((ioamhram_[0x104] << 8) + (cc - divLastUpdate_), isDoubleSpeed());
       intreq_.setEventTime<intevent_blit>((ioamhram_[0x140] & lcdc_en)
             ? lcd_.nextMode1IrqTime()
             : cc + (70224 << is_doublespeed));
@@ -466,6 +456,7 @@ void Memory::updateInput() {
 
 void Memory::updateOamDma(unsigned long const cc) {
 	unsigned char const *const oamDmaSrc = oamDmaSrcPtr();
+	const unsigned sramHighBits = cart_.oamDmaSrc() == oam_dma_src_sram && cart_.mbc2Ram() ? 0xF0 : 0;
 	unsigned cycles = (cc - lastOamDmaUpdate_) >> 2;
 
 	while (cycles--) {
@@ -476,7 +467,7 @@ void Memory::updateOamDma(unsigned long const cc) {
 			if (oamDmaPos_ == 0)
 				startOamDma(lastOamDmaUpdate_ - 1);
 
-			if (oamDmaSrc) ioamhram_[oamDmaPos_] = oamDmaSrc[oamDmaPos_];
+			if (oamDmaSrc) ioamhram_[oamDmaPos_] = oamDmaSrc[oamDmaPos_] | sramHighBits;
 			else if (cart_.isHuC3()) ioamhram_[oamDmaPos_] = cart_.HuC3Read(oamDmaPos_, cc);
 			else ioamhram_[oamDmaPos_] = cart_.rtcRead();
 
@@ -489,17 +480,13 @@ void Memory::updateOamDma(unsigned long const cc) {
 }
 
 void Memory::oamDmaInitSetup() {
+	// DMG mirrors DE/DF onto FE/FF. CGB treats E0-FF as out of range.
 	if (ioamhram_[0x146] < 0xA0) {
 		cart_.setOamDmaSrc(ioamhram_[0x146] < 0x80 ? oam_dma_src_rom : oam_dma_src_vram);
-	} else if (ioamhram_[0x146] < 0xFE - isCgb() * 0x1E) {
+	} else if (ioamhram_[0x146] < 0x100 - isCgb() * 0x20) {
 		cart_.setOamDmaSrc(ioamhram_[0x146] < 0xC0 ? oam_dma_src_sram : oam_dma_src_wram);
 	} else
 		cart_.setOamDmaSrc(oam_dma_src_invalid);
-}
-
-static unsigned char const * oamDmaSrcZero() {
-	static unsigned char zeroMem[0xA0];
-	return zeroMem;
 }
 
 unsigned char const * Memory::oamDmaSrcPtr() const {
@@ -507,7 +494,7 @@ unsigned char const * Memory::oamDmaSrcPtr() const {
 	case oam_dma_src_rom:
 		return cart_.romdata(ioamhram_[0x146] >> 6) + (ioamhram_[0x146] << 8);
 	case oam_dma_src_sram:
-		return cart_.rsrambankptr() ? cart_.rsrambankptr() + (ioamhram_[0x146] << 8) : 0;
+		return cart_.rsrambankptr() ? cart_.rsrambankptr() + cart_.ramAddress(ioamhram_[0x146] << 8) : 0;
 	case oam_dma_src_vram:
 		return cart_.vrambankptr() + (ioamhram_[0x146] << 8);
 	case oam_dma_src_wram:
@@ -517,7 +504,7 @@ unsigned char const * Memory::oamDmaSrcPtr() const {
 		break;
 	}
 
-	return ioamhram_[0x146] == 0xFF && !isCgb() ? oamDmaSrcZero() : cart_.rdisabledRam();
+	return cart_.rdisabledRam();
 }
 
 void Memory::startOamDma(unsigned long cc) {
@@ -591,6 +578,14 @@ unsigned Memory::nontrivial_ff_read(unsigned const p, unsigned long const cc) {
 		return lcd_.cgbBgColorRead(ioamhram_[0x168] & 0x3F, cc);
 	case 0x6B:
 		return lcd_.cgbSpColorRead(ioamhram_[0x16A] & 0x3F, cc);
+	case 0x76:
+	case 0x77:
+		if (!isCgb())
+			return 0xFF;
+		if (!psg_.isEnabled())
+			return 0;
+		psg_.generateSamples(cc, isDoubleSpeed());
+		return p == 0x76 ? psg_.pcm12() : psg_.pcm34();
 	default:
 		break;
 	}
@@ -645,7 +640,7 @@ unsigned Memory::nontrivial_read(unsigned const p, unsigned long const cc) {
 			}
 
 			if (cart_.rsrambankptr())
-				return cart_.rsrambankptr()[p];
+				return cart_.readRam(p);
 
 			if (cart_.isHuC3())
 				return cart_.HuC3Read(p, cc);
@@ -707,10 +702,17 @@ void Memory::nontrivial_ff_write(unsigned const p, unsigned data, unsigned long 
 
 		data |= 0x7E - isCgb() * 2;
 		break;
-	case 0x04:
+	case 0x04: {
+		const unsigned long divider = (ioamhram_[0x104] << 8) + (cc - divLastUpdate_);
+		tima_.resetDivider(cc, divider, TimaInterruptRequester(intreq_));
+		if (isCgb()) {
+			psg_.generateSamples(cc, isDoubleSpeed());
+			psg_.resetDivider(divider, isDoubleSpeed());
+		}
 		ioamhram_[0x104] = 0;
 		divLastUpdate_ = cc;
 		return;
+	}
 	case 0x05:
 		tima_.setTima(data, cc, TimaInterruptRequester(intreq_));
 		break;
@@ -719,7 +721,8 @@ void Memory::nontrivial_ff_write(unsigned const p, unsigned data, unsigned long 
 		break;
 	case 0x07:
 		data |= 0xF8;
-		tima_.setTac(data, cc, TimaInterruptRequester(intreq_));
+		tima_.setTac(data, cc, (ioamhram_[0x104] << 8) + (cc - divLastUpdate_),
+		             TimaInterruptRequester(intreq_));
 		break;
 	case 0x0F:
 		updateIrqs(cc);
@@ -892,7 +895,7 @@ void Memory::nontrivial_ff_write(unsigned const p, unsigned data, unsigned long 
 
 				psg_.setEnabled(false);
 			} else {
-				psg_.reset();
+				psg_.reset((ioamhram_[0x104] << 8) + (cc - divLastUpdate_), isDoubleSpeed());
 				psg_.setEnabled(true);
 			}
 		}
@@ -924,11 +927,11 @@ void Memory::nontrivial_ff_write(unsigned const p, unsigned data, unsigned long 
          unsigned is_doublespeed = (unsigned)isDoubleSpeed();
 			if ((ioamhram_[0x140] ^ data) & lcdc_en)
          {
-				unsigned const lyc = lcd_.getStat(ioamhram_[0x145], cc)
+				unsigned const lyc = (ioamhram_[0x141] | lcd_.getStat(ioamhram_[0x145], cc))
 				                     & lcdstat_lycflag;
 				bool const hdmaEnabled = lcd_.hdmaIsEnabled();
 
-				lcd_.lcdcChange(data, cc);
+				lcd_.lcdcChange(data, cc, lyc != 0);
 				ioamhram_[0x144] = 0;
 				ioamhram_[0x141] &= 0xF8;
 
@@ -1050,14 +1053,14 @@ void Memory::nontrivial_ff_write(unsigned const p, unsigned data, unsigned long 
 		return;
 	case 0x55:
 		if (isCgb()) {
-			ioamhram_[0x155] = data & 0x7F;
-
 			if (lcd_.hdmaIsEnabled()) {
 				if (!(data & 0x80)) {
 					ioamhram_[0x155] |= 0x80;
 					lcd_.disableHdma(cc);
-				}
+				} else
+					ioamhram_[0x155] = data & 0x7F;
 			} else {
+				ioamhram_[0x155] = data & 0x7F;
 				if (data & 0x80) {
 					if (ioamhram_[0x140] & lcdc_en) {
 						lcd_.enableHdma(cc);
@@ -1156,7 +1159,7 @@ void Memory::nontrivial_write(unsigned const p, unsigned const data, unsigned lo
 			}
 		} else if (p < 0xC000) {
 			if (cart_.wsrambankptr())
-				cart_.wsrambankptr()[p] = data;
+				cart_.writeRam(p, data);
 			else if (cart_.isHuC3())
 				cart_.HuC3Write(p, data);
 			else
@@ -1181,9 +1184,9 @@ std::size_t Memory::fillSoundBuffer(unsigned long cc) {
 	return psg_.fillBuffer();
 }
 
-int Memory::loadROM(const void *romdata, unsigned int romsize, unsigned int forceModel, const bool multicartCompat)
+int Memory::loadROM(const void *romdata, unsigned int romsize, unsigned int forceModel)
 {
-   if (const int fail = cart_.loadROM(romdata, romsize, forceModel, multicartCompat))
+   if (const int fail = cart_.loadROM(romdata, romsize, forceModel))
       return fail;
    psg_.init(cart_.isCgb());
    lcd_.reset(ioamhram_, cart_.vramdata(), cart_.isCgb());

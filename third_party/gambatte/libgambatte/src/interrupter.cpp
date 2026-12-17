@@ -27,10 +27,27 @@ Interrupter::Interrupter(unsigned short &sp, unsigned short &pc)
 {
 }
 
-unsigned long Interrupter::interrupt(unsigned const address, unsigned long cc, Memory &memory) {
+unsigned long Interrupter::interrupt(unsigned long cc, Memory &memory, InterruptRequester &requester) {
+	unsigned pending = requester.pendingIrqs();
+	const bool pushesToIe = sp_ == 0;
+	if (pushesToIe)
+		requester.di();
+	else
+		requester.ackIrq(pending & -pending);
 	cc += 8;
 	sp_ = (sp_ - 1) & 0xFFFF;
 	memory.write(sp_, pc_ >> 8, cc);
+	// The first stack write can change IE before the vector is latched.
+	// A second write to IE comes after the latch. A cancelled dispatch
+	// still pushes the return address and jumps to $0000 without clearing IF.
+	if (pushesToIe) {
+		pending = requester.pendingIrqs();
+		if (pending)
+			requester.ackIrq(pending & -pending);
+	}
+	unsigned address = pending ? 0x40 : 0;
+	for (unsigned bit = pending & -pending; bit > 1; bit >>= 1)
+		address += 8;
 	cc += 4;
 	sp_ = (sp_ - 1) & 0xFFFF;
 	memory.write(sp_, pc_ & 0xFF, cc);

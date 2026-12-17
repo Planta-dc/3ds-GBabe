@@ -31,11 +31,12 @@ struct GsCode {
 };
 
 class Memory;
+class InterruptRequester;
 
 class Interrupter {
 public:
 	Interrupter(unsigned short &sp, unsigned short &pc);
-	unsigned long interrupt(unsigned address, unsigned long cycleCounter, Memory &memory);
+	unsigned long interrupt(unsigned long cycleCounter, Memory &memory, InterruptRequester &requester);
 	void setGameShark(std::string const &codes);
 	void clearCheats();
 

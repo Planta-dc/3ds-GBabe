@@ -53,6 +53,7 @@ public:
    void *rambank2_ptr() const { return mem_.rambank2_ptr(); }
    void *bankedram_ptr() const { return mem_.bankedram_ptr(); }
    void *rombank0_ptr() const { return mem_.rombank0_ptr(); }
+   void *romimage_ptr() const { return mem_.romimage_ptr(); }
    void *rombank1_ptr() const { return mem_.rombank1_ptr(); }
    void *zeropage_ptr() const { return mem_.zeropage_ptr(); }
    void *oamram_ptr() const { return mem_.oamram_ptr(); }
@@ -79,8 +80,8 @@ public:
 		return mem_.saveBasePath();
 	}
 
-	int load(const void *romdata, unsigned int romsize, unsigned int forceModel, bool multicartCompat) {
-		return mem_.loadROM(romdata, romsize, forceModel, multicartCompat);
+	int load(const void *romdata, unsigned int romsize, unsigned int forceModel) {
+		return mem_.loadROM(romdata, romsize, forceModel);
 	}
 
 #if 0

@@ -141,7 +141,7 @@ class LCD
 
       unsigned long nextMode1IrqTime() const { return eventTimes_(MODE1_IRQ); }
 
-      void lcdcChange(unsigned data, unsigned long cycleCounter);
+      void lcdcChange(unsigned data, unsigned long cycleCounter, bool previousLycMatch = false);
       void lcdstatChange(unsigned data, unsigned long cycleCounter);
       void lycRegChange(unsigned data, unsigned long cycleCounter);
 

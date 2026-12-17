@@ -26,6 +26,15 @@ namespace {
 
 using namespace gambatte;
 
+/* The fetcher keeps the tile in display order, starting with the low bits. */
+static inline void drawBgTile(video_pixel_t *dst, video_pixel_t const (*pairs)[2], unsigned tile)
+{
+	std::memcpy(dst,     pairs[ tile        & 15], 2 * sizeof(video_pixel_t));
+	std::memcpy(dst + 2, pairs[(tile >> 4)  & 15], 2 * sizeof(video_pixel_t));
+	std::memcpy(dst + 4, pairs[(tile >> 8)  & 15], 2 * sizeof(video_pixel_t));
+	std::memcpy(dst + 6, pairs[(tile >> 12) & 15], 2 * sizeof(video_pixel_t));
+}
+
 #define PREP(u8) (((u8) << 7 & 0x80) | ((u8) << 5 & 0x40) | ((u8) << 3 & 0x20) | ((u8) << 1 & 0x10) \
                 | ((u8) >> 1 & 0x08) | ((u8) >> 3 & 0x04) | ((u8) >> 5 & 0x02) | ((u8) >> 7 & 0x01))
 
@@ -67,6 +76,7 @@ static unsigned short const expand_lut[0x200] = {
 namespace M2_Ly0    { DECLARE_FUNC(0, 0); }
 namespace M2_LyNon0 { DECLARE_FUNC(0, 0); DECLARE_FUNC(1, 0); }
 namespace M3Start { DECLARE_FUNC(0, 0); DECLARE_FUNC(1, 0); }
+
 namespace M3Loop {
 namespace Tile {
 	DECLARE_FUNC(0, 0x80);
@@ -260,6 +270,7 @@ namespace M3Start {
 
 namespace M3Loop {
 
+
 static void doFullTilesUnrolledDmg(PPUPriv &p, int const xend, video_pixel_t *const dbufline,
 		unsigned char const *const tileMapLine, unsigned const tileline, unsigned tileMapXpos) {
 	unsigned const tileIndexSign = ~p.lcdc << 3 & 0x80;
@@ -326,28 +337,16 @@ static void doFullTilesUnrolledDmg(PPUPriv &p, int const xend, video_pixel_t *co
 			xpos += n;
 
 			if (!lcdcBgEn(p)) {
-				do { *dst++ = p.bgPalette[0]; } while (dst != dstend);
+				do {
+					*dst++ = p.bgPalette[0];
+				} while (dst != dstend);
 				tileMapXpos += n >> 3;
 
 				unsigned const tno = tileMapLine[(tileMapXpos - 1) & 0x1F];
 				ntileword = expand_lut[(tileDataLine + tno * 16 - (tno & tileIndexSign) * 32)[0]]
 				          + expand_lut[(tileDataLine + tno * 16 - (tno & tileIndexSign) * 32)[1]] * 2;
 			} else do {
-				/* DMG fast path: a precomputed expansion of
-				 * bgPalette[0..3] (slot 0 of bgPaletteExpanded)
-				 * turns the 8-dependent-load gather (gcc 13 -O3
-				 * refuses to vectorise -- SSE2 has no u32 gather,
-				 * so the missed log shows
-				 * "no vectype for stmt: _ = bgPalette[_];" at every
-				 * call site) into two 16-byte memcpys.  The
-				 * expansion is rebuilt by LCD on every BG palette
-				 * write via refreshBgPaletteExpansion(0). */
-				{
-					unsigned const lo = ntileword & 0xFF;
-					unsigned const hi = ntileword >> 8;
-					std::memcpy(&dst[0], p.bgPaletteExpanded[0][lo], 4 * sizeof(video_pixel_t));
-					std::memcpy(&dst[4], p.bgPaletteExpanded[0][hi], 4 * sizeof(video_pixel_t));
-				}
+				drawBgTile(dst, p.bgPaletteExpanded[0], ntileword);
 				dst += 8;
 
 				unsigned const tno = tileMapLine[tileMapXpos & 0x1F];
@@ -401,6 +400,7 @@ static void doFullTilesUnrolledDmg(PPUPriv &p, int const xend, video_pixel_t *co
 					unsigned spword       = p.spwordList[i];
 					video_pixel_t const *const spPalette = p.spPalette + (attrib >> 2 & 4);
 					video_pixel_t *d = dst + pos;
+
 
 					if (!(attrib & attr_bgpriority)) {
 						switch (n) {
@@ -516,19 +516,7 @@ static void doFullTilesUnrolledCgb(PPUPriv &p, int const xend, video_pixel_t *co
 			xpos += n;
 
 			do {
-				/* CGB fast path: same precomputed expansion as the
-				 * DMG path above, but the per-tile palette is
-				 * selected by the attribute byte's low 3 bits.
-				 * Each frame typically activates only a few
-				 * palettes, so the hot working set stays well
-				 * inside L1 even though the full table is 32 KiB
-				 * (u32 build). */
-				{
-					unsigned const lo = ntileword & 0xFF;
-					unsigned const hi = ntileword >> 8;
-					std::memcpy(&dst[0], p.bgPaletteExpanded[nattrib & 7][lo], 4 * sizeof(video_pixel_t));
-					std::memcpy(&dst[4], p.bgPaletteExpanded[nattrib & 7][hi], 4 * sizeof(video_pixel_t));
-				}
+				drawBgTile(dst, p.bgPaletteExpanded[nattrib & 7], ntileword);
 				dst += 8;
 
 				unsigned const tno = tileMapLine[ tileMapXpos & 0x1F          ];
@@ -600,6 +588,7 @@ static void doFullTilesUnrolledCgb(PPUPriv &p, int const xend, video_pixel_t *co
                   spPalette = p.spPalette + (sattrib >> 2 & 4);
                else
                   spPalette = p.spPalette + (sattrib & 7) * 4;
+
 
 					if (!((attrib | sattrib) & bgprioritymask)) {
 						unsigned char  *const idt = idtab + pos;
@@ -786,6 +775,7 @@ static void plotPixel(PPUPriv &p) {
 				--i;
 			} while (i >= 0 && int(p.spriteList[i].spx) > xpos - 8);
 
+
 			if (spdata && lcdcObjEn(p)
 					&& (!((attrib | p.attrib) & attr_bgpriority) || !twdata || !lcdcBgEn(p))) {
             if(p.dmgMode)//support gb games in gbc mode
@@ -803,6 +793,7 @@ static void plotPixel(PPUPriv &p) {
 				p.spwordList[i] >>= 2;
 				--i;
 			} while (i >= 0 && int(p.spriteList[i].spx) > xpos - 8);
+
 
 			if (spdata && lcdcObjEn(p) && (!(attrib & attr_bgpriority) || !twdata))
 				pixel = p.spPalette[(attrib >> 2 & 4) + spdata];
@@ -840,6 +831,7 @@ static unsigned long nextM2Time(PPUPriv const &p)
 
 	return nextm2;
 }
+
 
 static void xpos168(PPUPriv &p) {
    unsigned is_doublespeed    = (unsigned)p.lyCounter.isDoubleSpeed();
@@ -1041,7 +1033,7 @@ namespace Tile {
 		if ((p.winDrawState & win_draw_start) && handleWinDrawStartReq(p))
 			return StartWindowDraw::f0(p);
 
-		doFullTilesUnrolled(p);
+			doFullTilesUnrolled(p);
 
 		if (p.xpos == 168) {
 			++p.cycles;
@@ -1769,3 +1761,5 @@ void PPU::update(unsigned long const cc) {
 }
 
 }
+
+

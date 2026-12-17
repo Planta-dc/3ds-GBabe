@@ -59,14 +59,13 @@ public:
    void *rambank2_ptr() const { return cart_.wramdata(0) + 0x2000; }
    void *bankedram_ptr() const { return cart_.wramdata(1); }
    void *rombank0_ptr() const { return cart_.romdata(0); }
+   void *romimage_ptr() const { return cart_.romimage(); }
    void *rombank1_ptr() const { return cart_.romdata(0) + 0x4000; }
    void *zeropage_ptr() const { return (void*)(ioamhram_ + 0x0180); }
    void *oamram_ptr() const { return (void*)ioamhram_; }
 #else
-   /* GBabe patch: the libretro build owns .sav loading through the core's own
-    * file stream helpers. This front-end writes the save file itself (see
-    * Memory::savedata_ptr(), used from source/emu_gambatte.cpp), so the two
-    * hooks are not needed and the calls would not link. */
+   void loadSavedata() { cart_.loadSavedata(); }
+   void saveSavedata() { cart_.saveSavedata(); }
 #endif
 	std::string const saveBasePath() const { return cart_.saveBasePath(); }
 
@@ -162,7 +161,7 @@ public:
 #endif
 	void updateInput();
 
-   int loadROM(const void *romdata, unsigned int romsize, unsigned int forceModel, const bool multicartCompat);
+   int loadROM(const void *romdata, unsigned int romsize, unsigned int forceModel);
 
    /* Forwarders for unlicensed-mapper hooks. Currently only Sachen
     * MMC1 carts use them; for every other cartridge type these are

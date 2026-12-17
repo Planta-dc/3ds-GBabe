@@ -19,6 +19,7 @@
 #include "memptrs.h"
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 namespace gambatte
 {
@@ -35,23 +36,35 @@ namespace gambatte
       , rambankdata_(0)
       , wramdataend_(0)
       , oamDmaSrc_(oam_dma_src_off)
+      , mbc2Ram_(false)
    {
+   }
+
+   void MemPtrs::freeChunk()
+   {
+      delete []memchunk_;
+      memchunk_ = 0;
    }
 
    MemPtrs::~MemPtrs()
    {
-      delete []memchunk_;
+      freeChunk();
    }
 
    void MemPtrs::reset(const unsigned rombanks, const unsigned rambanks, const unsigned wrambanks)
    {
-      delete []memchunk_;
-      memchunk_     = new unsigned char[
+      freeChunk();
+      const std::size_t chunkBytes =
          0x4000 
          + rombanks * 0x4000ul + 0x4000
          + rambanks * 0x2000ul 
          + wrambanks * 0x1000ul 
-         + 0x4000];
+         + 0x4000;
+      /* In BreadBox the session arena serves it (systems/gb/gb_mem.c: a request it cannot serve ends the session there and
+       * never returns); the check stays for a build without it. */
+      memchunk_ = new (std::nothrow) unsigned char[chunkBytes];
+      if (!memchunk_)
+         return;
 
       romdata_[0]   = romdata();   
       rambankdata_  = romdata_[0] + rombanks * 0x4000ul + 0x4000;
@@ -94,8 +107,9 @@ namespace gambatte
 
       rsrambankptr_ = (flags & READ_EN) && srambankptr != wdisabledRam() - 0xA000 ? srambankptr : rdisabledRamw() - 0xA000;
       wsrambankptr_ = (flags & WRITE_EN) ? srambankptr : wdisabledRam() - 0xA000;
-      rmem_[0xB] = rmem_[0xA] = rsrambankptr_;
-      wmem_[0xB] = wmem_[0xA] = wsrambankptr_;
+      mbc2Ram_ = flags & MBC2_RAM;
+      rmem_[0xB] = rmem_[0xA] = mbc2Ram_ ? 0 : rsrambankptr_;
+      wmem_[0xB] = wmem_[0xA] = mbc2Ram_ ? 0 : wsrambankptr_;
       disconnectOamDmaAreas();
    }
 
@@ -110,8 +124,8 @@ namespace gambatte
    {
       rmem_[0x3] = rmem_[0x2] = rmem_[0x1] = rmem_[0x0] = romdata_[0];
       rmem_[0x7] = rmem_[0x6] = rmem_[0x5] = rmem_[0x4] = romdata_[1];
-      rmem_[0xB] = rmem_[0xA] = rsrambankptr_;
-      wmem_[0xB] = wmem_[0xA] = wsrambankptr_;
+      rmem_[0xB] = rmem_[0xA] = mbc2Ram_ ? 0 : rsrambankptr_;
+      wmem_[0xB] = wmem_[0xA] = mbc2Ram_ ? 0 : wsrambankptr_;
       rmem_[0xC] = wmem_[0xC] = wramdata_[0] - 0xC000;
       rmem_[0xD] = wmem_[0xD] = wramdata_[1] - 0xD000;
       rmem_[0xE] = wmem_[0xE] = wramdata_[0] - 0xE000;

@@ -23,9 +23,7 @@
 namespace gambatte {
 
 HuC3Chip::HuC3Chip()
-: baseTime_(0)
-, haltTime_(0)
-, dataTime_(0)
+: p_()
 , writingTime_(0)
 , ramValue_(0)
 , shift_(0)
@@ -33,39 +31,46 @@ HuC3Chip::HuC3Chip()
 , modeflag_(HUC3_NONE)
 , irBaseCycle_(0)
 , enabled_(false)
-, halted_(false)
 , irReceivingPulse_(false)
 {
 }
 
+static uint64_t wallTime() {
+    const std::time_t now = std::time(NULL);
+    return now < 0 ? 0 : static_cast<uint64_t>(now);
+}
+
 void HuC3Chip::doLatch() {
-	uint64_t tmp = (halted_ ? haltTime_ : std::time(0)) - baseTime_;
+    const uint64_t now = p_.halted ? p_.halt : wallTime();
+    if (p_.base > now)
+        p_.base = now;
+    const uint64_t tmp = now - p_.base;
     
     unsigned minute = (tmp / 60) % 1440;
     unsigned day = (tmp / 86400) & 0xFFF;
-    dataTime_ = (day << 12) | minute;
+    p_.data = (day << 12) | minute;
 }
 
 void HuC3Chip::saveState(SaveState &state) const {
-	state.huc3.baseTime = baseTime_;
-	state.huc3.haltTime = haltTime_;
-    state.huc3.dataTime = dataTime_;
+	state.huc3.baseTime = p_.base;
+	state.huc3.haltTime = p_.halt;
+    state.huc3.dataTime = p_.data;
     state.huc3.writingTime = writingTime_;
     state.huc3.ramValue = ramValue_;
     state.huc3.shift = shift_;
-    state.huc3.halted = halted_;
+    state.huc3.halted = p_.halted;
     state.huc3.modeflag = modeflag_;
     state.huc3.irBaseCycle = irBaseCycle_;
     state.huc3.irReceivingPulse = irReceivingPulse_;
 }
 
 void HuC3Chip::loadState(SaveState const &state) {
-	baseTime_ = state.huc3.baseTime;
-	haltTime_ = state.huc3.haltTime;
-    dataTime_ = state.huc3.dataTime;
+	p_.base = state.huc3.baseTime;
+	p_.halt = state.huc3.haltTime;
+    p_.data = state.huc3.dataTime;
     ramValue_ = state.huc3.ramValue;
     shift_ = state.huc3.shift;
-    halted_ = state.huc3.halted;
+    p_.halted = state.huc3.halted;
     modeflag_ = state.huc3.modeflag;
     writingTime_ = state.huc3.writingTime;
     irBaseCycle_ = state.huc3.irBaseCycle;
@@ -129,7 +134,7 @@ void HuC3Chip::write(unsigned p, unsigned data) {
                 // read time
                 doLatch();
                 if(modeflag_ == HUC3_READ) {
-                    ramValue_ = (dataTime_ >> shift_) & 0x0F;
+                    ramValue_ = (p_.data >> shift_) & 0x0F;
                     shift_ += 4;
                     if(shift_ > 24) shift_ = 0;
                 }
@@ -181,8 +186,10 @@ void HuC3Chip::write(unsigned p, unsigned data) {
 void HuC3Chip::updateTime() {
     unsigned minute = (writingTime_ & 0xFFF) % 1440;
     unsigned day = (writingTime_ & 0xFFF000) >> 12;
-    baseTime_ = std::time(0) - minute*60 - day*86400;
-    haltTime_ = baseTime_;
+    const uint64_t now = wallTime();
+    const uint64_t elapsed = minute * 60 + day * 86400;
+    p_.base = elapsed > now ? 0 : now - elapsed;
+    p_.halt = p_.base;
     
 }
 

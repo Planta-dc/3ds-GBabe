@@ -1170,12 +1170,12 @@ void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbM
 	state.cpu.cycleCounter = cgb ? 0x102A0 : 0x102A0 + 0x8D2C;
 	state.cpu.pc = 0x100;
 	state.cpu.sp = 0xFFFE;
-	/* The registers the boot ROM hands over at 0x100 (Pan Docs, Power Up
-	 * Sequence, CPU registers; Mooneye acceptance/boot_regs-dmgABC and
-	 * boot_regs-cgb): a Game Boy (DMG) A=01 B=00 C=13 D=00 E=D8 H=01 L=4D,
-	 * F=B0 (Z set, H and C set unless the header checksum at 0x14D is 00,
-	 * then F=80); a Game Boy Color in Color mode A=11 F=80 B=00 C=00
-	 * D=FF E=56 H=00 L=0D. */
+	/* The registers the boot ROM hands over at 0x100 (Pan Docs, Power Up Sequence, CPU registers; Mooneye
+	 * acceptance/boot_regs-dmgABC and boot_regs-cgb): a Game Boy (DMG) A=01 B=00 C=13 D=00 E=D8 H=01 L=4D, F=B0
+	 * (Z set, H and C set unless the header checksum at 0x14D is 00, then F=80); a Game Boy Color in Color mode A=11
+	 * F=80 B=00 C=00 D=FF E=56 H=00 L=0D. Run as an Advance (gbaCgbMode: never set by BreadBox, which presents a
+	 * Game Boy Color) its boot ROM ends with INC B: B=01, F=00. A Color running a plain game (only with a forced
+	 * model, which BreadBox never asks for) is not modelled: it gets the Color-mode values. */
 	if (cgb) {
 		state.cpu.a = 0x11;
 		state.cpu.b = gbaCgbMode ? 0x01 : 0x00;
@@ -1300,6 +1300,7 @@ void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbM
 
 	// spu.cycleCounter >> 12 & 7 represents the frame sequencer position.
 	state.spu.cycleCounter = (cgb ? 0x1E00 : 0x2400) | (state.cpu.cycleCounter >> 1 & 0x1FF);
+	state.spu.runningSum = 0x8000;
 
 	state.spu.ch1.sweep.counter = SoundUnit::counter_disabled;
 	state.spu.ch1.sweep.shadow = 0;

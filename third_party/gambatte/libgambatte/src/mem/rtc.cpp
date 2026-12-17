@@ -25,42 +25,50 @@ namespace gambatte
    Rtc::Rtc()
       : activeData_(NULL),
       activeSet_(NULL),
-      baseTime_(0),
-      haltTime_(0),
+      p_(),
       index_(5),
-      dataDh_(0),
-      dataDl_(0),
-      dataH_(0),
-      dataM_(0),
-      dataS_(0),
-      enabled_(false),
-      lastLatchData_(false)
+      enabled_(false)
    {
+   }
+
+   static uint64_t wallTime()
+   {
+      const std::time_t now = std::time(NULL);
+      return now < 0 ? 0 : static_cast<uint64_t>(now);
+   }
+
+   uint64_t Rtc::elapsed(uint64_t now)
+   {
+      // Adopt the corrected wall clock instead of subtracting from a future epoch.
+      if (p_.base > now)
+         p_.base = now;
+      return now - p_.base;
    }
 
    void Rtc::doLatch()
    {
-      uint64_t tmp = ((dataDh_ & 0x40) ? haltTime_ : std::time(0)) - baseTime_;
-
-      while (tmp > 0x1FF * 86400)
+      const uint64_t period = 512ULL * 86400;
+      uint64_t tmp = elapsed((p_.dh & 0x40) ? p_.halt : wallTime());
+      if (tmp >= period)
       {
-         baseTime_ += 0x1FF * 86400;
-         tmp      -= 0x1FF * 86400;
-         dataDh_   |= 0x80;
+         const uint64_t withinPeriod = tmp % period;
+         p_.base += tmp - withinPeriod;
+         tmp = withinPeriod;
+         p_.dh |= 0x80;
       }
 
-      dataDl_  = (tmp / 86400) & 0xFF;
-      dataDh_ &= 0xFE;
-      dataDh_ |= ((tmp / 86400) & 0x100) >> 8;
+      p_.dl  = (tmp / 86400) & 0xFF;
+      p_.dh &= 0xFE;
+      p_.dh |= ((tmp / 86400) & 0x100) >> 8;
       tmp    %= 86400;
 
-      dataH_   = tmp / 3600;
+      p_.h   = tmp / 3600;
       tmp    %= 3600;
 
-      dataM_   = tmp / 60;
+      p_.m   = tmp / 60;
       tmp     %= 60;
 
-      dataS_ = tmp;
+      p_.s = tmp;
    }
 
    void Rtc::doSwapActive()
@@ -73,23 +81,23 @@ namespace gambatte
       else switch (index_)
       {
          case 0x00:
-            activeData_ = &dataS_;
+            activeData_ = &p_.s;
             activeSet_ = &Rtc::setS;
             break;
          case 0x01:
-            activeData_ = &dataM_;
+            activeData_ = &p_.m;
             activeSet_ = &Rtc::setM;
             break;
          case 0x02:
-            activeData_ = &dataH_;
+            activeData_ = &p_.h;
             activeSet_ = &Rtc::setH;
             break;
          case 0x03:
-            activeData_ = &dataDl_;
+            activeData_ = &p_.dl;
             activeSet_ = &Rtc::setDl;
             break;
          case 0x04:
-            activeData_ = &dataDh_;
+            activeData_ = &p_.dh;
             activeSet_ = &Rtc::setDh;
             break;
       }
@@ -97,74 +105,69 @@ namespace gambatte
 
    void Rtc::saveState(SaveState &state) const
    {
-      state.rtc.baseTime      = baseTime_;
-      state.rtc.haltTime      = haltTime_;
-      state.rtc.dataDh        = dataDh_;
-      state.rtc.dataDl        = dataDl_;
-      state.rtc.dataH         = dataH_;
-      state.rtc.dataM         = dataM_;
-      state.rtc.dataS         = dataS_;
-      state.rtc.lastLatchData = lastLatchData_;
+      state.rtc.baseTime      = p_.base;
+      state.rtc.haltTime      = p_.halt;
+      state.rtc.dataDh        = p_.dh;
+      state.rtc.dataDl        = p_.dl;
+      state.rtc.dataH         = p_.h;
+      state.rtc.dataM         = p_.m;
+      state.rtc.dataS         = p_.s;
+      state.rtc.lastLatchData = p_.latch;
    }
 
    void Rtc::loadState(const SaveState &state)
    {
-      baseTime_      = state.rtc.baseTime;
-      haltTime_      = state.rtc.haltTime;
-      dataDh_        = state.rtc.dataDh;
-      dataDl_        = state.rtc.dataDl;
-      dataH_         = state.rtc.dataH;
-      dataM_         = state.rtc.dataM;
-      dataS_         = state.rtc.dataS;
-      lastLatchData_ = state.rtc.lastLatchData;
+      p_.base      = state.rtc.baseTime;
+      p_.halt      = state.rtc.haltTime;
+      p_.dh        = state.rtc.dataDh;
+      p_.dl        = state.rtc.dataDl;
+      p_.h         = state.rtc.dataH;
+      p_.m         = state.rtc.dataM;
+      p_.s         = state.rtc.dataS;
+      p_.latch = state.rtc.lastLatchData;
 
       doSwapActive();
    }
 
+   void Rtc::setField(unsigned value, unsigned unit, unsigned range)
+   {
+      const uint64_t now = (p_.dh & 0x40) ? p_.halt : wallTime();
+      const uint64_t total = elapsed(now);
+      const uint64_t next = total - (total / unit % range) * unit + value * unit;
+      p_.base = next > now ? 0 : now - next;
+   }
+
    void Rtc::setDh(const unsigned new_dh)
    {
-      const uint64_t unixtime     = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
-      const uint64_t old_highdays = ((unixtime - baseTime_) / 86400) & 0x100;
-      baseTime_                   += old_highdays * 86400;
-      baseTime_                   -= ((new_dh & 0x1) << 8) * 86400;
+      const uint64_t wall = wallTime();
+      const bool halted = p_.dh & 0x40;
+      const uint64_t total = elapsed(halted ? p_.halt : wall);
+      const unsigned unit = 256 * 86400;
+      const uint64_t next = total - (total / unit % 2) * unit + (new_dh & 1) * unit;
 
-      if ((dataDh_ ^ new_dh) & 0x40)
-      {
-         if (new_dh & 0x40)
-            haltTime_ = std::time(0);
-         else
-            baseTime_ += std::time(0) - haltTime_;
-      }
+      if (!halted && (new_dh & 0x40))
+         p_.halt = wall;
+      const uint64_t now = (new_dh & 0x40) ? p_.halt : wall;
+      p_.base = next > now ? 0 : now - next;
    }
 
    void Rtc::setDl(const unsigned new_lowdays)
    {
-      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
-      const uint64_t old_lowdays = ((unixtime - baseTime_) / 86400) & 0xFF;
-      baseTime_ += old_lowdays * 86400;
-      baseTime_ -= new_lowdays * 86400;
+      setField(new_lowdays, 86400, 256);
    }
 
    void Rtc::setH(const unsigned new_hours)
    {
-      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
-      const uint64_t old_hours = ((unixtime - baseTime_) / 3600) % 24;
-      baseTime_ += old_hours * 3600;
-      baseTime_ -= new_hours * 3600;
+      setField(new_hours, 3600, 24);
    }
 
    void Rtc::setM(const unsigned new_minutes)
    {
-      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
-      const uint64_t old_minutes = ((unixtime - baseTime_) / 60) % 60;
-      baseTime_ += old_minutes * 60;
-      baseTime_ -= new_minutes * 60;
+      setField(new_minutes, 60, 60);
    }
 
    void Rtc::setS(const unsigned new_seconds)
    {
-      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
-      baseTime_ += (unixtime - baseTime_) % 60;
-      baseTime_ -= new_seconds;
+      setField(new_seconds, 1, 60);
    }
 }

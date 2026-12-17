@@ -207,10 +207,67 @@ Result csndExecCmds(bool waitDone);
 
 void   CSND_SetPlayStateR(u32 channel, u32 value);
 void   CSND_SetChnRegs(u32 flags, u32 physaddr0, u32 physaddr1, u32 totalbytesize, u32 chnVolumes, u32 capVolumes);
+void   CSND_SetBlock(u32 channel, u32 blockid, u32 physaddr, u32 size);
 u32    CSND_VOL(float left, float right);
 void   CSND_SetPlayState(u32 channel, u32 value);
 Result csndPlaySound(int chn, u32 flags, u32 sampleRate, float vol, float pan,
-		     void *data0, void *data1, u32 size);
+                     void *data0, void *data1, u32 size);
+
+/* NDSP (the DSP). The 3DS audio path plays through these; CSND above is only
+ * the no-firmware fallback. The host stands in for the DSP the same way it
+ * stands in for CSND: with GBABE_HOST_AUDIO=1 it pretends to play the wave
+ * buffers it is given, in real time, tracking an exact sample position, so
+ * the buffer-queue path audio.c uses can be measured without a console. */
+typedef struct
+{
+    u32 status;
+    s16 *data_pcm16;
+    u8  *data_pcm8;
+    u32 nsamples;      /* stereo frames in the buffer                */
+    u32 offset;        /* samples played into the buffer so far      */
+} ndspWaveBuf;
+
+enum
+{
+    NDSP_WBUF_FREE = 0,
+    NDSP_WBUF_DONE,
+    NDSP_WBUF_QUEUED,
+    NDSP_WBUF_PLAYING,
+};
+
+#define NDSP_OUTPUT_MONO   0
+#define NDSP_OUTPUT_STEREO 1
+
+#define NDSP_INTERP_DISABLED  0
+#define NDSP_INTERP_LINEAR    1
+#define NDSP_INTERP_POLYPHASE 2
+
+#define NDSP_FORMAT_STEREO_PCM16 0
+
+Result ndspInit(void);
+void   ndspExit(void);
+void   ndspSetOutputMode(u32 mode);
+void   ndspChnReset(u32 channel);
+void   ndspChnSetInterp(u32 channel, u32 interp);
+void   ndspChnSetRate(u32 channel, float rate);
+void   ndspChnSetFormat(u32 channel, u32 format);
+void   ndspChnSetMix(u32 channel, float *mix);
+void   ndspChnWaveBufAdd(u32 channel, ndspWaveBuf *waveBuf);
+void   ndspChnWaveBufClear(u32 channel);
+bool   ndspChnIsPlaying(u32 channel);
+u32    ndspChnGetSamplePos(u32 channel);
+void   ndspChnSetPaused(u32 channel, bool pause);
+void   ndspSetCapture(ndspWaveBuf *waveBuf);
+Result DSP_FlushDataCache(const void *adr, u32 size);
+
+/* What the simulated DSP is playing right now, read back for the host audio
+ * tests (the NDSP equivalent of reading the CSND ring). Fills `frames` stereo
+ * frames from the current playback position. Returns 0 on success. */
+int g_host_ndsp_read(s16 *out, unsigned frames);
+/* Report on the simulated DSP's queue, like g_host_csnd_report(): 0 when the
+ * stream was continuous. */
+int g_host_ndsp_report(void);
+void g_host_ndsp_reset(void);
 
 void *linearAlloc(size_t size);
 void  linearFree(void *mem);

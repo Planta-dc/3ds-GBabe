@@ -43,32 +43,43 @@ S) start step on sound power on.
 namespace gambatte
 {
 
+   // Distinguish edge-driven Color envelope states from old cycle deadlines.
+   // The existing tagged postcard field retains its width and overall size.
+   static const unsigned long noiseEnvelopeTag = 0xffff0000ul;
+   static const unsigned noiseDividerPeriod = 0x1000;
+
    PSG::PSG()
       :  buffer_(0)
       ,  bufferSize_(0)
       ,  bufferPos_(0)
       ,  lastUpdate_(0)
-      ,  cycleCounter_(0)
       ,  soVol_(0)
       ,  rsum_(0x8000) // initialize to 0x8000 to prevent borrows from high word, xor away later
       ,  enabled_(false)
       ,  deltas_(false)
-    {
+      ,  cgb_(false)
+      ,  noiseDivPhase_(0)
+      ,  noiseDivStep_(0)
+   {
    }
 
    void PSG::init(const bool cgb)
    {
       ch1_.init(cgb);
       ch3_.init(cgb);
+      ch4_.init(cgb);
+      cgb_ = cgb;
    }
 
-   void PSG::reset()
+   void PSG::reset(unsigned long divider, bool doubleSpeed)
    {
-      cycleCounter_ = 0;
       ch1_.reset();
       ch2_.reset();
       ch3_.reset();
       ch4_.reset();
+      setDividerPhase(divider, doubleSpeed);
+      // Powering on while DIV-APU is high skips the next falling edge.
+      noiseDivStep_ = noiseDivPhase_ >= noiseDividerPeriod / 2 ? 8 : 0;
    }
 
    void PSG::setStatePtrs(SaveState &state)
@@ -78,36 +89,94 @@ namespace gambatte
 
    void PSG::saveState(SaveState &state)
    {
+      state.spu.runningSum = rsum_;
       ch1_.saveState(state);
       ch2_.saveState(state);
       ch3_.saveState(state);
       ch4_.saveState(state);
+      if (cgb_)
+         state.spu.ch4.env.counter = noiseEnvelopeTag | (noiseDivStep_ << 4) | ch4_.envelopeClocks();
    }
 
    void PSG::loadState(const SaveState &state)
    {
+      rsum_ = state.spu.runningSum;
       ch1_.loadState(state);
       ch2_.loadState(state);
       ch3_.loadState(state);
       ch4_.loadState(state);
 
       lastUpdate_ = state.cpu.cycleCounter;
-      cycleCounter_ = state.spu.cycleCounter;
       setSoVolume(state.mem.ioamhram.get()[0x124]);
       mapSo(state.mem.ioamhram.get()[0x125]);
       enabled_ = state.mem.ioamhram.get()[0x126] >> 7 & 1;
+
+      const auto *io = state.mem.ioamhram.get();
+      setDividerPhase((io[0x104] << 8) + (lastUpdate_ - state.mem.divLastUpdate), io[0x14D] & 0x80);
+      if (cgb_) {
+         const unsigned long counter = state.spu.ch4.env.counter;
+         if ((counter & 0xffffff00ul) == noiseEnvelopeTag) {
+            noiseDivStep_ = std::min(static_cast<unsigned>((counter >> 4) & 15), 8u);
+            ch4_.setEnvelopeClocks(std::min(static_cast<unsigned>(counter & 15), 8u));
+         } else {
+            // Old postcards have a sample deadline. Recover its frame step
+            // and envelope pace while keeping the stored volume and LFSR.
+            const unsigned long now = state.spu.cycleCounter;
+            noiseDivStep_ = ((now >> 12) + 6) & 7;
+            const unsigned clocks = counter == SoundUnit::counter_disabled ? 0 :
+               static_cast<unsigned>(std::min(8ul, ((counter > now ? counter - now : 0) + 0x7fff) >> 15));
+            ch4_.setEnvelopeClocks(clocks);
+         }
+      }
    }
 
    void PSG::accumulateChannels(const unsigned long cycles)
    {
-      unsigned long const cc = cycleCounter_;
       uint_least32_t *const buf = buffer_ + bufferPos_;
       std::memset(buf, 0, cycles * sizeof(uint_least32_t));
-      ch1_.update(buf, soVol_, cc, cc + cycles);
-      ch2_.update(buf, soVol_, cc, cc + cycles);
-      ch3_.update(buf, soVol_, cc, cc + cycles);
-      ch4_.update(buf, soVol_, cc, cc + cycles);
-      cycleCounter_ = (cc + cycles) % SoundUnit::counter_max;
+      ch1_.update(buf, soVol_, cycles);
+      ch2_.update(buf, soVol_, cycles);
+      ch3_.update(buf, soVol_, cycles);
+      if (!cgb_ || !enabled_) {
+         ch4_.update(buf, soVol_, cycles);
+         return;
+      }
+
+      unsigned long remaining = cycles;
+      auto *noise = buf;
+      while (remaining) {
+         const unsigned long span = std::min(remaining, noiseDividerPeriod - static_cast<unsigned long>(noiseDivPhase_));
+         ch4_.update(noise, soVol_, span);
+         noise += span;
+         remaining -= span;
+         noiseDivPhase_ += span;
+         if (noiseDivPhase_ == noiseDividerPeriod) {
+            noiseDivPhase_ = 0;
+            clockNoiseDivider();
+         }
+      }
+   }
+
+   void PSG::clockNoiseDivider()
+   {
+      if (noiseDivStep_ == 8) {
+         noiseDivStep_ = 0;
+      } else if (++noiseDivStep_ == 8) {
+         noiseDivStep_ = 0;
+         ch4_.clockEnvelope();
+      }
+   }
+
+   void PSG::setDividerPhase(unsigned long divider, bool doubleSpeed)
+   {
+      noiseDivPhase_ = (divider >> (1 + doubleSpeed)) & (noiseDividerPeriod - 1);
+   }
+
+   void PSG::resetDivider(unsigned long divider, bool doubleSpeed)
+   {
+      if (cgb_ && enabled_ && (divider & (0x1000ul << doubleSpeed)))
+         clockNoiseDivider();
+      noiseDivPhase_ = 0;
    }
 
    void PSG::generateSamples(unsigned long const cycleCounter, bool const doubleSpeed)

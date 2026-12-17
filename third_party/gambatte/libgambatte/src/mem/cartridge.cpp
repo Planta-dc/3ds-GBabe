@@ -18,6 +18,7 @@
  ***************************************************************************/
 #include "cartridge.h"
 #include "../savestate.h"
+#include "cart_support.h"
 #include <cstring>
 #include <string.h>
 #include <algorithm>
@@ -28,9 +29,17 @@ extern void cartridge_set_rumble(unsigned active);
 namespace gambatte
 {
 
-   static unsigned toMulti64Rombank(const unsigned rombank)
+   static bool hasMbc1Subheader(const unsigned char *rom, unsigned offset)
    {
-      return (rombank >> 1 & 0x30) | (rombank & 0xF);
+      // Some subheaders have only their boot logo populated.
+      return rom[0x104] == 0xCE && rom[0x105] == 0xED &&
+         std::memcmp(rom + 0x104, rom + offset + 0x104, 48) == 0;
+   }
+
+   static bool isMbc1Multicart(const unsigned char *rom, unsigned bytes)
+   {
+      return bytes == 0x100000 && hasMbc1Subheader(rom, 0x40000) &&
+         (hasMbc1Subheader(rom, 0x80000) || hasMbc1Subheader(rom, 0xC0000));
    }
 
    static inline unsigned rambanks(MemPtrs const &memptrs)
@@ -51,15 +60,17 @@ namespace gambatte
    };
    class Mbc0 : public DefaultMbc {
       MemPtrs &memptrs;
+      const bool alwaysRam;
       bool enableRam;
       public:
-      explicit Mbc0(MemPtrs &memptrs)
-         : memptrs(memptrs),
-         enableRam(false)
+      Mbc0(MemPtrs &memptrs, bool alwaysRam)
+         : memptrs(memptrs), alwaysRam(alwaysRam), enableRam(alwaysRam)
       {
+         if (alwaysRam)
+            memptrs.setRambank(MemPtrs::READ_EN | MemPtrs::WRITE_EN, 0);
       }
       virtual void romWrite(const unsigned P, const unsigned data) {
-         if (P < 0x2000) {
+         if (!alwaysRam && P < 0x2000) {
             enableRam = (data & 0xF) == 0xA;
             memptrs.setRambank(enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0, 0);
          }
@@ -68,130 +79,105 @@ namespace gambatte
          ss.enableRam = enableRam;
       }
       virtual void loadState(const SaveState::Mem &ss) {
-         enableRam = ss.enableRam;
+         enableRam = alwaysRam || ss.enableRam;
          memptrs.setRambank(enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0, 0);
       }
    };
 
-   class Mbc1 : public DefaultMbc {
+   class Mbc1 : public Mbc {
       MemPtrs &memptrs;
-      unsigned char rombank;
-      unsigned char rambank;
+      const unsigned stride;   // MBC1M wires the upper two bits one address line lower.
+      // Older postcards can have different ROM and RAM high bits. Keep their
+      // physical mapping until the game next writes a banking register.
+      static const unsigned unifiedLatch = 0x8000;
+      int legacyRamBank;  // -1 when the current hardware latch drives both windows
+      unsigned char legacyRomBank;
+      unsigned char lowBank;
+      unsigned char highBank;
       bool enableRam;
-      bool rambankMode;
-      static unsigned adjustedRombank(unsigned bank) { return (bank & 0x1F) ? bank : bank | 1; }
-      void setRambank() const { memptrs.setRambank(enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0, rambank & (rambanks(memptrs) - 1)); }
-      void setRombank() const { memptrs.setRombank(adjustedRombank(rombank) & (rombanks(memptrs) - 1)); }
+      bool mode;
+
+      void applyLowBank() const {
+         const unsigned bankLow = (lowBank ? lowBank : 1) & ((1u << stride) - 1);
+         memptrs.setRombank(((highBank << stride) | bankLow) & (rombanks(memptrs) - 1));
+      }
+
+      void applyRamBank() const {
+         const unsigned bank = legacyRamBank >= 0 ? legacyRamBank : (mode ? highBank : 0);
+         const unsigned ramBank = bank & (rambanks(memptrs) - 1);
+         memptrs.setRambank(enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0, ramBank);
+      }
+
+      void applyBanks() {
+         legacyRamBank = -1;
+         memptrs.setRombank0(mode ? (highBank << stride) & (rombanks(memptrs) - 1) : 0);
+         applyLowBank();
+         applyRamBank();
+      }
+
       public:
-      explicit Mbc1(MemPtrs &memptrs)
+      Mbc1(MemPtrs &memptrs, bool multicart)
          : memptrs(memptrs),
-         rombank(1),
-         rambank(0),
+         stride(multicart ? 4 : 5),
+         legacyRamBank(-1), legacyRomBank(0),
+         lowBank(1),
+         highBank(0),
          enableRam(false),
-         rambankMode(false)
+         mode(false)
       {
       }
-      virtual void romWrite(const unsigned P, const unsigned data) {
-         switch (P >> 13 & 3) {
+
+      virtual void romWrite(const unsigned address, const unsigned data) {
+         switch (address >> 13 & 3) {
             case 0:
                enableRam = (data & 0xF) == 0xA;
-               setRambank();
+               applyRamBank();
                break;
             case 1:
-               rombank = rambankMode ? data & 0x1F : (rombank & 0x60) | (data & 0x1F);
-               setRombank();
+               lowBank = data & 0x1F;
+               applyBanks();
                break;
             case 2:
-               if (rambankMode) {
-                  rambank = data & 3;
-                  setRambank();
-               } else {
-                  rombank = (data << 5 & 0x60) | (rombank & 0x1F);
-                  setRombank();
-               }
+               highBank = data & 3;
+               applyBanks();
                break;
             case 3:
-               // Pretty sure this should take effect immediately, but I have a policy not to change old behavior
-               // unless I have something (eg. a verified test or a game) that justifies it.
-               rambankMode = data & 1;
+               mode = data & 1;
+               applyBanks();
                break;
          }
       }
+
       virtual void saveState(SaveState::Mem &ss) const {
-         ss.rombank = rombank;
-         ss.rambank = rambank;
+         ss.rombank = legacyRamBank >= 0 ? legacyRomBank : unifiedLatch | (highBank << 5) | lowBank;
+         ss.rambank = legacyRamBank >= 0 ? legacyRamBank : highBank;
          ss.enableRam = enableRam;
-         ss.rambankMode = rambankMode;
+         ss.rambankMode = mode;
       }
+
       virtual void loadState(const SaveState::Mem &ss) {
-         rombank = ss.rombank;
-         rambank = ss.rambank;
+         lowBank = ss.rombank & 0x1F;
+         mode = ss.rambankMode;
          enableRam = ss.enableRam;
-         rambankMode = ss.rambankMode;
-         setRambank();
-         setRombank();
-      }
-   };
-   class Mbc1Multi64 : public Mbc {
-      MemPtrs &memptrs;
-      unsigned char rombank;
-      bool enableRam;
-      bool rombank0Mode;
-      static unsigned adjustedRombank(unsigned bank) { return (bank & 0x1F) ? bank : bank | 1; }
-      void setRombank() const {
-         if (rombank0Mode) {
-            const unsigned rb = toMulti64Rombank(rombank);
-            memptrs.setRombank0(rb & 0x30);
-            memptrs.setRombank(adjustedRombank(rb));
-         } else {
-            memptrs.setRombank0(0);
-            memptrs.setRombank(adjustedRombank(rombank) & (rombanks(memptrs) - 1));
+         if (ss.rombank & unifiedLatch) {
+            highBank = (ss.rombank >> 5) & 3;
+            applyBanks();
+            return;
          }
+         highBank = (mode ? ss.rambank : ss.rombank >> 5) & 3;
+         legacyRomBank = ss.rombank & 0x7F;
+         legacyRamBank = ss.rambank;
+         memptrs.setRombank0(0);
+         const unsigned bank = (legacyRomBank & 0x1F) ? legacyRomBank : legacyRomBank | 1;
+         memptrs.setRombank(bank & (rombanks(memptrs) - 1));
+         applyRamBank();
       }
-      public:
-      explicit Mbc1Multi64(MemPtrs &memptrs)
-         : memptrs(memptrs),
-         rombank(1),
-         enableRam(false),
-         rombank0Mode(false)
-      {
-      }
-      virtual void romWrite(const unsigned P, const unsigned data) {
-         switch (P >> 13 & 3) {
-            case 0:
-               enableRam = (data & 0xF) == 0xA;
-               memptrs.setRambank(enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0, 0);
-               break;
-            case 1:
-               rombank = (rombank & 0x60) | (data & 0x1F);
-               memptrs.setRombank(rombank0Mode
-                        ? adjustedRombank(toMulti64Rombank(rombank))
-                        : adjustedRombank(rombank) & (rombanks(memptrs) - 1));
-               break;
-            case 2:
-               rombank = (data << 5 & 0x60) | (rombank & 0x1F);
-               setRombank();
-               break;
-            case 3:
-               rombank0Mode = data & 1;
-               setRombank();
-               break;
-         }
-      }
-      virtual void saveState(SaveState::Mem &ss) const {
-         ss.rombank = rombank;
-         ss.enableRam = enableRam;
-         ss.rambankMode = rombank0Mode;
-      }
-      virtual void loadState(const SaveState::Mem &ss) {
-         rombank = ss.rombank;
-         enableRam = ss.enableRam;
-         rombank0Mode = ss.rambankMode;
-         memptrs.setRambank(enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0, 0);
-         setRombank();
-      }
+
       virtual bool isAddressWithinAreaRombankCanBeMappedTo(unsigned addr, unsigned bank) const {
-         return (addr < 0x4000) == ((bank & 0xF) == 0);
+         const unsigned lowMask = (1u << stride) - 1;
+         if (addr < 0x4000)
+            return !(bank & lowMask);
+         return stride == 4 || (bank & lowMask) || rombanks(memptrs) < (1u << stride);
       }
    };
    /* ---------------------------------------------------------------- *
@@ -273,17 +259,6 @@ namespace gambatte
     *  pass still unlocks at the right point.                         *
     * ---------------------------------------------------------------- */
 
-   /* Apply the Sachen MMC1 address bit permutation to a 16-bit
-    * address. Bits 0,1,4,6 are swapped pairwise (A0<->A6, A1<->A4);
-    * all other bits pass through unchanged. The transform is its
-    * own inverse. */
-   static inline unsigned sachenScramble(unsigned addr) {
-      return (addr & ~0x53u)
-           | ((addr >> 6) & 0x01u)
-           | ((addr >> 3) & 0x02u)
-           | ((addr << 3) & 0x10u)
-           | ((addr << 6) & 0x40u);
-   }
 
    class Mbc1Sachen : public Mbc {
       MemPtrs &memptrs;
@@ -445,34 +420,48 @@ namespace gambatte
       MemPtrs &memptrs;
       unsigned char rombank;
       bool enableRam;
+
+      void applyRomBank() const {
+         memptrs.setRombank(rombank & (rombanks(memptrs) - 1));
+      }
+
+      void applyRamBank() const {
+         const unsigned access = enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0;
+         memptrs.setRambank(access | MemPtrs::MBC2_RAM, 0);
+      }
+
       public:
       explicit Mbc2(MemPtrs &memptrs)
          : memptrs(memptrs),
          rombank(1),
          enableRam(false)
       {
+         applyRamBank();
       }
-      virtual void romWrite(const unsigned P, const unsigned data) {
-         switch (P & 0x6100) {
-            case 0x0000:
-               enableRam = (data & 0xF) == 0xA;
-               memptrs.setRambank(enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0, 0);
-               break;
-            case 0x2100:
-               rombank = data & 0xF;
-               memptrs.setRombank(rombank & (rombanks(memptrs) - 1));
-               break;
+
+      virtual void romWrite(const unsigned address, const unsigned data) {
+         if (address >= 0x4000)
+            return;
+         if (address & 0x100) {
+            rombank = data & 0xF;
+            if (!rombank) rombank = 1;
+            applyRomBank();
+         } else {
+            enableRam = (data & 0xF) == 0xA;
+            applyRamBank();
          }
       }
+
       virtual void saveState(SaveState::Mem &ss) const {
          ss.rombank = rombank;
          ss.enableRam = enableRam;
       }
+
       virtual void loadState(const SaveState::Mem &ss) {
-         rombank = ss.rombank;
+         rombank = ss.rombank & 0xF;
          enableRam = ss.enableRam;
-         memptrs.setRambank(enableRam ? MemPtrs::READ_EN | MemPtrs::WRITE_EN : 0, 0);
-         memptrs.setRombank(rombank & (rombanks(memptrs) - 1));
+         applyRamBank();
+         applyRomBank();
       }
    };
    class Mbc3 : public DefaultMbc {
@@ -777,57 +766,6 @@ namespace gambatte
       return n;
    }
 
-   /* Sum the bytes that the bootstrap logo check would actually
-    * fetch from a locked Sachen MMC1 cartridge across logical
-    * addresses 0x0104..0x0133. While locked, the mapper forces A7
-    * high, so reads of logical 0x104..0x133 are routed to
-    * logical 0x184..0x1B3; the address scrambler then permutes
-    * bits 0,1,4,6 of each address before indexing the ROM. The
-    * resulting byte stream from a genuine Sachen MMC1 dump always
-    * sums to one of two magic constants (SACHEN_LOGO_SUM_A/B),
-    * which is what detectSachenMmc1() compares against.
-    *
-    * Implementation note: the address bit permutation is its own
-    * inverse, so applying sachenScramble to 0x184+i yields the
-    * physical ROM offset that the mapper would supply when the
-    * CPU reads logical 0x104+i in the locked state. */
-   static unsigned sachenScrambledLogoSum(const uint8_t *rom) {
-      unsigned sum = 0;
-      for (unsigned i = 0; i < 0x30; ++i)
-         sum += rom[sachenScramble(0x184 + i)];
-      return sum;
-   }
-
-   /* Magic checksums of the two Sachen logo variants that NewRisingSun
-    * identified by scanning known dumps. The 5446 value is the
-    * unscrambled Nintendo-logo byte sum, used here only as a negative
-    * filter -- if the cart already contains a plain Nintendo logo at
-    * 0x0104 it is not a Sachen cart no matter what else looks odd. */
-   enum {
-      NINTENDO_LOGO_SUM      = 5446,
-      SACHEN_LOGO_SUM_A      = 5542,
-      SACHEN_LOGO_SUM_B      = 7484
-   };
-
-   static bool detectSachenMmc1(const uint8_t *rom, unsigned romsize) {
-      if (romsize < 0x200)
-         return false;
-
-      unsigned plainSum = 0;
-      for (unsigned i = 0; i < 0x30; ++i)
-         plainSum += rom[0x104 + i];
-      if (plainSum == NINTENDO_LOGO_SUM)
-         return false; /* legitimate Nintendo logo present -> not Sachen */
-
-      /* Only the variant whose scrambled logo lives at offset 0x184
-       * corresponds to a Sachen *MMC1* dump (the 0x104 variant is
-       * MMC2, which this implementation does not handle). */
-      if (romsize < 0x1B4)
-         return false;
-      const unsigned sum184 = sachenScrambledLogoSum(rom);
-      return sum184 == SACHEN_LOGO_SUM_A || sum184 == SACHEN_LOGO_SUM_B;
-   }
-
    /* Read one byte from the cartridge image as it would appear at
     * logical CPU address `logicalAddr` once the Sachen MMC1 scramble
     * has been undone. `logicalAddr` must lie in 0x0100..0x01FF. */
@@ -836,16 +774,28 @@ namespace gambatte
       return rom[sachenScramble(logicalAddr)];
    }
 
-   int Cartridge::loadROM(const void *data, unsigned int romsize, unsigned int forceModel, const bool multiCartCompat)
+   /* With no buffer (data == NULL) the host supplies the file itself: a peek at its first 0x200 bytes for the header,
+    * then the whole body in one read straight into the cartridge's own ROM array, so the game exists once in memory. */
+   extern "C" bool bb_gb_core_head(void *dst, unsigned bytes) __attribute__((weak));
+   extern "C" bool bb_gb_core_body(void *dst, unsigned bytes) __attribute__((weak));
+
+   int Cartridge::loadROM(const void *data, unsigned int romsize, unsigned int forceModel)
    {
       const uint8_t *romdata = (uint8_t*)data;
-      if (romsize < 0x4000 || !romdata)
+      uint8_t streamedHead[0x200];
+      const bool streamed = !romdata && bb_gb_core_head && bb_gb_core_body;
+      if (romsize < 0x4000 || (!romdata && !streamed))
          return -1;
+      if (streamed) {
+         if (!bb_gb_core_head(streamedHead, sizeof(streamedHead)))
+            return -1;
+         romdata = streamedHead;
+      }
 
       unsigned rambanks = 1;
       unsigned rombanks = 2;
       bool cgb = false;
-      enum Cartridgetype { PLAIN, MBC1, MBC2, MBC3, MBC5, HUC1, HUC3, SACHEN_MMC1 } type = PLAIN;
+      enum Cartridgetype { PLAIN, PLAIN_RAM, MBC1, MBC2, MBC3, MBC5, HUC1, HUC3, SACHEN_MMC1 } type = PLAIN;
       bool rumble = false;
 
       isSachen_ = detectSachenMmc1(romdata, romsize);
@@ -882,8 +832,8 @@ namespace gambatte
             case 0x03: gambatte_log(RETRO_LOG_INFO, "MBC1 ROM+RAM+BATTERY loaded.\n"); type = MBC1; break;
             case 0x05: gambatte_log(RETRO_LOG_INFO, "MBC2 ROM loaded.\n"); type = MBC2; break;
             case 0x06: gambatte_log(RETRO_LOG_INFO, "MBC2 ROM+BATTERY loaded.\n"); type = MBC2; break;
-            case 0x08: gambatte_log(RETRO_LOG_INFO, "Plain ROM with additional RAM loaded.\n"); type = MBC2; break;
-            case 0x09: gambatte_log(RETRO_LOG_INFO, "Plain ROM with additional RAM and Battery loaded.\n"); type = MBC2;break;
+            case 0x08: gambatte_log(RETRO_LOG_INFO, "Plain ROM with additional RAM loaded.\n"); type = PLAIN_RAM; break;
+            case 0x09: gambatte_log(RETRO_LOG_INFO, "Plain ROM with additional RAM and Battery loaded.\n"); type = PLAIN_RAM; break;
             case 0x0B: gambatte_log(RETRO_LOG_INFO, "MM01 ROM not supported.\n"); return -1;
             case 0x0C: gambatte_log(RETRO_LOG_INFO, "MM01 ROM not supported.\n"); return -1;
             case 0x0D: gambatte_log(RETRO_LOG_INFO, "MM01 ROM not supported.\n"); return -1;
@@ -913,7 +863,7 @@ namespace gambatte
 
          switch (header[0x0149])
          {
-               case 0x00: /*std::puts("No RAM");*/ rambanks = type == MBC2; break;
+               case 0x00: /*std::puts("No RAM");*/ rambanks = type == MBC2 || type == PLAIN_RAM; break;
                case 0x01: /*std::puts("2kB RAM");*/ /*rambankrom=1; break;*/
                case 0x02: /*std::puts("8kB RAM");*/
                   rambanks = 1;
@@ -964,10 +914,16 @@ namespace gambatte
       ggUndoList_.clear();
       mbc.reset();
       memptrs_.reset(rombanks, rambanks, cgb ? 8 : 2);
+      if (!memptrs_.allocated())
+         return -1;   /* no room for the cartridge: the host reports it */
       rtc_.set(false, 0);
       huc3_.set(false);
 
-      memcpy(memptrs_.romdata(), romdata, ((romsize / 0x4000) * 0x4000ul) * sizeof(unsigned char));
+      if (streamed) {
+         if (!bb_gb_core_body(memptrs_.romdata(), (romsize / 0x4000) * 0x4000u))
+            return -1;
+      } else
+         memcpy(memptrs_.romdata(), romdata, ((romsize / 0x4000) * 0x4000ul) * sizeof(unsigned char));
       std::memset(memptrs_.romdata() + (romsize / 0x4000) * 0x4000ul, 0xFF, (rombanks - romsize / 0x4000) * 0x4000ul);
 
       /* Pre-descramble every 16 KiB bank's 0x100..0x1FF window so the
@@ -994,14 +950,11 @@ namespace gambatte
 
       switch (type)
       {
-         case PLAIN: mbc.reset(new Mbc0(memptrs_)); break;
+         case PLAIN:
+         case PLAIN_RAM: mbc.reset(new Mbc0(memptrs_, type == PLAIN_RAM)); break;
          case MBC1:
-                     if (!rambanks && rombanks == 64 && multiCartCompat) {
-                        /*std::puts("Multi-ROM \"MBC1\" presumed");*/
-                        mbc.reset(new Mbc1Multi64(memptrs_));
-                     } else
-                        mbc.reset(new Mbc1(memptrs_));
-                     break;
+            mbc.reset(new Mbc1(memptrs_, isMbc1Multicart(memptrs_.romdata(), romsize)));
+            break;
          case MBC2: mbc.reset(new Mbc2(memptrs_)); break;
          case MBC3: mbc.reset(new Mbc3(memptrs_, hasRtc(memptrs_.romdata()[0x147]) ? &rtc_ : 0)); break;
          case MBC5: mbc.reset(new Mbc5(memptrs_, rumble)); break;

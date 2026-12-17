@@ -20,6 +20,7 @@
 #define SOUND_CHANNEL3_H
 
 #include "gbint.h"
+#include "block_average.h"
 #include "length_counter.h"
 #include "master_disabler.h"
 
@@ -31,6 +32,7 @@ class Channel3 {
 public:
 	Channel3();
 	bool isActive() const { return master_; }
+	unsigned pcmSample() const { return master_ ? waveSample() : 0; }
 	void reset();
 	void init(bool cgb);
 	void setStatePtrs(SaveState &state);
@@ -42,7 +44,7 @@ public:
 	void setNr3(unsigned data) { nr3_ = data; }
 	void setNr4(unsigned data);
 	void setSo(unsigned long soMask);
-	void update(uint_least32_t *buf, unsigned long soBaseVol, unsigned long cc, unsigned long end);
+	void update(uint_least32_t *buf, unsigned long soBaseVol, unsigned long cycles);
 
 	unsigned waveRamRead(unsigned index) const {
 		if (master_) {
@@ -86,6 +88,7 @@ private:
 	unsigned long cycleCounter_;
 	unsigned long soMask_;
 	unsigned long prevOut_;
+	BlockAverage average_;
 	unsigned long waveCounter_;
 	unsigned long lastReadTime_;
 	unsigned char nr0_;
@@ -97,7 +100,9 @@ private:
 	bool master_;
 	bool cgb_;
 
+	unsigned waveSample() const { return (sampleBuf_ >> ((wavePos_ & 1) ? 0 : 4) & 0xf) >> rshift_; }
 	void updateWaveCounter(unsigned long cc);
+	void updateUltrasonic(uint_least32_t *buf, unsigned long outBase, unsigned long cycles);
 };
 
 }

@@ -85,8 +85,8 @@ namespace gambatte
 		if (hasRtc(memptrs_.romdata()[0x147]))
 		{
 			if (isHuC3())
-				return &huc3_.getBaseTime();
-			return &rtc_.getBaseTime();
+				return &huc3_.persist();
+			return &rtc_.persist();
 		}
 		return 0;
 	}
@@ -98,8 +98,8 @@ namespace gambatte
 		if (hasRtc(memptrs_.romdata()[0x147]))
 		{
 			if (isHuC3())
-				return (unsigned)sizeof(huc3_.getBaseTime());
-			return (unsigned)sizeof(rtc_.getBaseTime());
+				return (unsigned)sizeof(huc3_.persist());
+			return (unsigned)sizeof(rtc_.persist());
 		}
 		return 0;
 	}

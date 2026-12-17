@@ -196,6 +196,13 @@ struct SaveState {
 			bool master;
 		} ch4;
 
+		struct Output {   /* last output and the ultrasonic block remainder (zero in older states) */
+			unsigned long prevOut;
+			unsigned long avgResidual;
+			unsigned long avgOutBase;
+		} out1, out2, out3, out4;
+		unsigned long runningSum;
+
 		unsigned long cycleCounter;
 	} spu;
 

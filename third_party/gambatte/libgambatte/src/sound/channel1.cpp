@@ -176,7 +176,10 @@ void Channel1::setSo(unsigned long soMask) {
 }
 
 void Channel1::reset() {
-	cycleCounter_ = 0;
+	average_.reset();
+	// cycleCounter >> 12 & 7 represents the frame sequencer position.
+	cycleCounter_ &= 0xFFF;
+	cycleCounter_ += ~(cycleCounter_ + 2) << 1 & 0x1000;
 
 	dutyUnit_.reset();
 	envelopeUnit_.reset();
@@ -189,6 +192,9 @@ void Channel1::init(bool cgb) {
 }
 
 void Channel1::saveState(SaveState &state) {
+	state.spu.out1.prevOut = prevOut_;
+	state.spu.out1.avgResidual = static_cast<unsigned long>(average_.residual());
+	state.spu.out1.avgOutBase = average_.outBase();
 	sweepUnit_.saveState(state);
 	dutyUnit_.saveState(state.spu.ch1.duty, cycleCounter_);
 	envelopeUnit_.saveState(state.spu.ch1.env);
@@ -200,6 +206,8 @@ void Channel1::saveState(SaveState &state) {
 }
 
 void Channel1::loadState(SaveState const &state) {
+	average_.restore(state.spu.out1.avgResidual, state.spu.out1.avgOutBase);
+	prevOut_ = state.spu.out1.prevOut;
 	sweepUnit_.loadState(state);
 	dutyUnit_.loadState(state.spu.ch1.duty, state.mem.ioamhram.get()[0x111],
 	                    state.spu.ch1.nr4, state.spu.cycleCounter);
@@ -212,47 +220,54 @@ void Channel1::loadState(SaveState const &state) {
 	master_ = state.spu.ch1.master;
 }
 
-void Channel1::update(uint_least32_t *buf, unsigned long const soBaseVol, unsigned long cc, unsigned long const end) {
+void Channel1::update(uint_least32_t *buf, unsigned long const soBaseVol, unsigned long cycles) {
 	unsigned long const outBase = envelopeUnit_.dacIsOn() ? soBaseVol & soMask_ : 0;
 	unsigned long const outLow = outBase * (0 - 15ul);
+	unsigned long const endCycles = cycleCounter_ + cycles;
 
-	while (cc < end) {
+	for (;;) {
 		unsigned long const outHigh = master_
 		                            ? outBase * (envelopeUnit_.getVolume() * 2 - 15ul)
 		                            : outLow;
-		unsigned long const nextMajorEvent = std::min(nextEventUnit_->counter(), end);
+		unsigned long const nextMajorEvent = std::min(nextEventUnit_->counter(), endCycles);
 		unsigned long out = dutyUnit_.isHighState() ? outHigh : outLow;
 
+		if (outBase && dutyUnit_.ultrasonic()) {
+			buf = dutyUnit_.renderBlocks(buf, outBase, master_ ? 2L * envelopeUnit_.getVolume() : 0,
+			                             nextMajorEvent, cycleCounter_, prevOut_, average_);
+			out = dutyUnit_.isHighState() ? outHigh : outLow;
+		} else
+			average_.reset();  // a remainder never outlives the fast path
 		while (dutyUnit_.counter() <= nextMajorEvent) {
 			*buf = out - prevOut_;
 			prevOut_ = out;
-			buf += dutyUnit_.counter() - cc;
-			cc = dutyUnit_.counter();
+			buf += dutyUnit_.counter() - cycleCounter_;
+			cycleCounter_ = dutyUnit_.counter();
 
 			dutyUnit_.event();
 			out = dutyUnit_.isHighState() ? outHigh : outLow;
 		}
 
-		if (cc < nextMajorEvent) {
+		if (cycleCounter_ < nextMajorEvent) {
 			*buf = out - prevOut_;
 			prevOut_ = out;
-			buf += nextMajorEvent - cc;
-			cc = nextMajorEvent;
+			buf += nextMajorEvent - cycleCounter_;
+			cycleCounter_ = nextMajorEvent;
 		}
 
 		if (nextEventUnit_->counter() == nextMajorEvent) {
 			nextEventUnit_->event();
 			setEvent();
-		}
+		} else
+			break;
 	}
 
-	cycleCounter_ = cc;
-
-	if (cc >= SoundUnit::counter_max) {
-		dutyUnit_.resetCounters(cc);
-		lengthCounter_.resetCounters(cc);
-		envelopeUnit_.resetCounters(cc);
-		sweepUnit_.resetCounters(cc);
+	if (cycleCounter_ >= SoundUnit::counter_max) {
+		dutyUnit_.resetCounters(cycleCounter_);
+		lengthCounter_.resetCounters(cycleCounter_);
+		envelopeUnit_.resetCounters(cycleCounter_);
+		sweepUnit_.resetCounters(cycleCounter_);
+		cycleCounter_ -= SoundUnit::counter_max;
 	}
 }
 

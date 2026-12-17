@@ -418,6 +418,19 @@ SaverList::SaverList() {
 	{ static const char label[] = { w,e,m,a,s,t,r, NUL }; ADD(ppu.weMaster); }
 	{ static const char label[] = { l,c,d,s,i,r,q, NUL }; ADD(ppu.pendingLcdstatIrq); }
 	{ static const char label[] = { s,p,u,c,n,t,r, NUL }; ADD(spu.cycleCounter); }
+	{ static const char label[] = { p,s,g,r,s,u,m, NUL }; ADD(spu.runningSum); }
+	{ static const char label[] = { o,u,t,NO1,p,r,v, NUL }; ADD(spu.out1.prevOut); }
+	{ static const char label[] = { o,u,t,NO1,r,e,s, NUL }; ADD(spu.out1.avgResidual); }
+	{ static const char label[] = { o,u,t,NO1,b,a,s, NUL }; ADD(spu.out1.avgOutBase); }
+	{ static const char label[] = { o,u,t,NO2,p,r,v, NUL }; ADD(spu.out2.prevOut); }
+	{ static const char label[] = { o,u,t,NO2,r,e,s, NUL }; ADD(spu.out2.avgResidual); }
+	{ static const char label[] = { o,u,t,NO2,b,a,s, NUL }; ADD(spu.out2.avgOutBase); }
+	{ static const char label[] = { o,u,t,NO3,p,r,v, NUL }; ADD(spu.out3.prevOut); }
+	{ static const char label[] = { o,u,t,NO3,r,e,s, NUL }; ADD(spu.out3.avgResidual); }
+	{ static const char label[] = { o,u,t,NO3,b,a,s, NUL }; ADD(spu.out3.avgOutBase); }
+	{ static const char label[] = { o,u,t,NO4,p,r,v, NUL }; ADD(spu.out4.prevOut); }
+	{ static const char label[] = { o,u,t,NO4,r,e,s, NUL }; ADD(spu.out4.avgResidual); }
+	{ static const char label[] = { o,u,t,NO4,b,a,s, NUL }; ADD(spu.out4.avgOutBase); }
 	{ static const char label[] = { s,w,p,c,n,t,r, NUL }; ADD(spu.ch1.sweep.counter); }
 	{ static const char label[] = { s,w,p,s,h,d,w, NUL }; ADD(spu.ch1.sweep.shadow); }
 	{ static const char label[] = { s,w,p,n,e,g,   NUL }; ADD(spu.ch1.sweep.negging); }
@@ -502,16 +515,10 @@ static void writeSnapShot(omemstream &file) {
 	put24(file, 0);
 }
 
-/* Function-local static to make the construction lifetime
- * explicit. The previous translation-unit-scope static was
- * constructed at library load (before main / before any libretro
- * entry point) which made its construction order against other
- * library-load work implementation-defined. The list itself is
- * read-only after construction so concurrent reads are safe. */
-static const SaverList &saver_list(void) {
-	static SaverList instance;
-	return instance;
-}
+/* BreadBox binds and unbinds this core through its init/fini arrays.
+ * Keep this independent table at translation-unit scope so no process-exit
+ * destructor is registered each time the executable arena is reused. */
+static const SaverList saver_list;
 
 } // anon namespace
 
@@ -527,7 +534,7 @@ void StateSaver::saveState(const SaveState &state, void *data) {
 	
 	writeSnapShot(file);
 	
-	const SaverList &list = saver_list();
+	const SaverList &list = saver_list;
 	for (SaverList::const_iterator it = list.begin(); it != list.end(); ++it) {
 		file.write(it->label, it->labelsize);
 		(*it->save)(file, state);
@@ -547,8 +554,9 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
 
    file.ignore();
    file.ignore(get24(file));
+   state.spu.runningSum = 0x8000;   // states predating the mixer fields used the startup bias
 
-   const SaverList &list = saver_list();
+   const SaverList &list = saver_list;
    const Array<char> labelbuf(list.maxLabelsize());
    const Saver labelbufSaver = { labelbuf, 0, 0, list.maxLabelsize() };
 
@@ -591,7 +599,7 @@ size_t StateSaver::stateSize(const SaveState &state) {
 
    writeSnapShot(file);
 
-   const SaverList &list = saver_list();
+   const SaverList &list = saver_list;
    for (SaverList::const_iterator it = list.begin(); it != list.end(); ++it) {
       file.write(it->label, it->labelsize);
       (*it->save)(file, state);

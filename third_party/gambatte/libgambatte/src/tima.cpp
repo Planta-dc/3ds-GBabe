@@ -121,7 +121,8 @@ void Tima::setTma(unsigned const data, unsigned long const cc, TimaInterruptRequ
 	tma_ = data;
 }
 
-void Tima::setTac(unsigned const data, unsigned long const cc, TimaInterruptRequester timaIrq) {
+void Tima::setTac(unsigned const data, unsigned long const cc, unsigned long const divider,
+                  TimaInterruptRequester timaIrq) {
 	if (tac_ ^ data) {
 		unsigned long nextIrqEventTime = timaIrq.nextIrqEventTime();
 
@@ -143,7 +144,7 @@ void Tima::setTac(unsigned const data, unsigned long const cc, TimaInterruptRequ
 		}
 
 		if (data & 4) {
-			lastUpdate_ = (cc >> timaClock[data & 3]) << timaClock[data & 3];
+			lastUpdate_ = cc - (divider & ((1u << timaClock[data & 3]) - 1));
 			nextIrqEventTime = lastUpdate_ + ((256u - tima_) << timaClock[data & 3]) + 3;
 		}
 
@@ -151,6 +152,23 @@ void Tima::setTac(unsigned const data, unsigned long const cc, TimaInterruptRequ
 	}
 
 	tac_ = data;
+}
+
+void Tima::resetDivider(unsigned long const cc, unsigned long const divider,
+                        TimaInterruptRequester timaIrq) {
+	if (!(tac_ & 4))
+		return;
+
+	updateIrq(cc, timaIrq);
+	updateTima(cc);
+	unsigned shift = timaClock[tac_ & 3];
+	// TIMA is clocked by the falling edge of the selected divider bit.
+	if (tmatime_ == disabled_time && (divider & (1u << (shift - 1))) && ++tima_ == 0)
+		tmatime_ = cc + 3;
+	lastUpdate_ = cc;
+	timaIrq.setNextIrqEventTime(tmatime_ != disabled_time && tmatime_ > cc
+	                         ? tmatime_
+	                         : cc + ((256u - tima_) << shift) + 3);
 }
 
 unsigned Tima::tima(unsigned long cc) {

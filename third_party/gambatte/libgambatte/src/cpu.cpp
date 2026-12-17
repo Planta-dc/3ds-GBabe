@@ -483,8 +483,9 @@ void CPU::loadState(SaveState const &state) {
 // rst n (16 Cycles):
 // Push present address onto stack, jump to address n (one of 00h,08h,10h,18h,20h,28h,30h,38h):
 #define rst_n(n) do { \
+	cycleCounter += 4; \
 	PUSH(pc >> 8, pc & 0xFF); \
-	PC_MOD(n); \
+	pc = (n); \
 } while (0)
 
 // ret (16 cycles):
@@ -1012,10 +1013,7 @@ void CPU::process(unsigned long const cycles) {
 				if (!mem_.ime()
 					&& (   mem_.ff_read(0x0F, cycleCounter)
 					     & mem_.ff_read(0xFF, cycleCounter) & 0x1F)) {
-					if (mem_.isCgb())
-						cycleCounter += 4;
-					else
-						skip_ = true;
+					skip_ = true;
 				} else {
 					mem_.halt();
 

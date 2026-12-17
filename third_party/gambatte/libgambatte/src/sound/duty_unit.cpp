@@ -155,4 +155,31 @@ void DutyUnit::reviveCounter(unsigned long const cc) {
 	setCounter();
 }
 
+uint_least32_t *DutyUnit::renderBlocks(uint_least32_t *buf, unsigned long const outBase, long const span,
+		unsigned long const until, unsigned long &clock, unsigned long &previous, BlockAverage &average) {
+	unsigned long const start = clock;
+	unsigned long t = clock, binStart = clock, high = 0;
+	while (counter_ <= until) {
+		unsigned long const edge = counter_;
+		bool const isHigh = high_;
+		while (t < edge) {
+			unsigned long const binEnd = (binStart | (block_cycles - 1)) + 1;
+			unsigned long const stop = std::min(binEnd, edge);
+			if (isHigh)
+				high += stop - t;
+			t = stop;
+			if (t == binEnd) {
+				average.emit(buf + (binStart - start), outBase, span * long(high), long(binEnd - binStart), previous);
+				binStart = binEnd;
+				high = 0;
+			}
+		}
+		event();
+	}
+	if (t > binStart)
+		average.emit(buf + (binStart - start), outBase, span * long(high), long(t - binStart), previous);
+	clock = t;
+	return buf + (t - start);
+}
+
 }

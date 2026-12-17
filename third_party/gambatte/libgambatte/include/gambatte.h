@@ -43,7 +43,6 @@ public:
 	enum LoadFlag {
       FORCE_DMG        = 1, /**< Treat the ROM as not having CGB support regardless of what its header advertises. */
       GBA_CGB          = 2, /**< Use GBA intial CPU register values when in CGB mode. */
-      MULTICART_COMPAT = 4,  /**< Use heuristics to detect and support some multicart MBCs disguised as MBC1. */
       FORCE_CGB        = 8
 	};
 	
@@ -75,15 +74,12 @@ public:
 	  */
 	long runFor(gambatte::video_pixel_t *videoBuf, int pitch,
 			gambatte::uint_least32_t *soundBuf, std::size_t soundBufSize, unsigned &samples);
-
-	/** Deliver the sound buffer as per-sample deltas (see PSG::setDeltaOutput).
-	  * When enabled, runFor leaves the sound buffer as raw deltas instead of
-	  * prefix-summed samples, skipping the fillBuffer prefix-sum loop.
-	  * The caller is responsible for tracking the running sum via
-	  * soundRunningSum(). */
+	
+	/** Deliver the sound buffer as per-sample deltas (see PSG::setDeltaOutput)
+	  * and expose the running sum the caller must carry from call to call. */
 	void setSoundDeltaOutput(bool on);
 	uint_least32_t *soundRunningSum();
-	
+
 	/** Reset to initial state.
 	  * Equivalent to reloading a ROM image, or turning a Game Boy Color off and on again.
 	  */

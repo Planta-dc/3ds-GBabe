@@ -32,6 +32,17 @@ static unsigned long toPeriod(unsigned const nr3) {
 	return r << s;
 }
 
+/* Noise clocked every 8 cycles or faster (262 kHz and up; Shantae uses 524 kHz, Bionic Commando
+ * 262 kHz) is played as aligned 32-cycle block averages with the remainder carried (block_average.h):
+ * at most one output change per block instead of one per toggle. The generator steps exactly. The
+ * block acts as a 15-microsecond box filter: -0.65 dB at 14 kHz, inside the resampler's own roll-off.
+ * Tests build with BB_GB_NOISE_EXACT. */
+#ifdef BB_GB_NOISE_EXACT
+enum { noise_binned_period = 0 };
+#else
+enum { noise_binned_period = 8 };
+#endif
+
 namespace gambatte {
 
 Channel4::Lfsr::Lfsr()
@@ -89,6 +100,84 @@ inline void Channel4::Lfsr::event() {
 	backupCounter_ = counter_;
 }
 
+uint_least32_t *Channel4::Lfsr::render(uint_least32_t *buf, unsigned long low,
+		unsigned long high, unsigned long until, unsigned long &clock, unsigned long &previous) {
+	if (counter_ > until)
+		return buf;
+
+	const unsigned long period = toPeriod(nr3_);
+	const bool clocksLfsr = nr3_ < 0xE0;
+	const unsigned feedbackMask = nr3_ & 8 ? 0x4040 : 0x4000;
+	unsigned reg = reg_;
+	unsigned long next = counter_;
+	do {
+		const unsigned long output = reg & 1 ? low : high;
+		if (output != previous)
+			*buf += output - previous;
+		previous = output;
+		buf += next - clock;
+		clock = next;
+		next += period;
+		if (clocksLfsr) {
+			const unsigned bit = (reg ^ (reg >> 1)) & 1;
+			reg = (reg >> 1 & ~feedbackMask) | (0u - bit & feedbackMask);
+		}
+	} while (next <= until);
+	reg_ = reg;
+	counter_ = backupCounter_ = next;
+	return buf;
+}
+
+bool Channel4::Lfsr::ultrasonic() const {
+	return nr3_ < 0xE0 && toPeriod(nr3_) <= noise_binned_period;
+}
+
+static inline unsigned stepLfsr(unsigned const reg, unsigned const feedbackMask) {
+	unsigned const bit = (reg ^ (reg >> 1)) & 1;
+	return ((reg >> 1) & ~feedbackMask) | ((0u - bit) & feedbackMask);
+}
+
+uint_least32_t *Channel4::Lfsr::renderBinned(uint_least32_t *buf, unsigned long const outBase, long const vHigh,
+		unsigned long const until, unsigned long &clock, unsigned long &previous, BlockAverage &average) {
+	if (counter_ > until)
+		return buf;
+
+	unsigned long const period = toPeriod(nr3_);
+	unsigned const feedbackMask = nr3_ & 8 ? 0x4040 : 0x4000;
+	long const span = vHigh + 15;
+	unsigned reg = reg_;
+	unsigned long next = counter_;
+	unsigned long const last = next + (until - next) / period * period;  // the last step at or before `until`
+	unsigned long const start = clock;
+	unsigned long t = clock;
+	unsigned long binStart = clock;
+
+	while (t < last) {
+		unsigned long const binEnd = std::min((binStart | (block_cycles - 1)) + 1, last);
+		unsigned long high = 0;
+		while (t < binEnd) {
+			unsigned long const segEnd = std::min(next, binEnd);
+			if (~reg & 1)
+				high += segEnd - t;
+			t = segEnd;
+			if (t == next) {
+				reg = stepLfsr(reg, feedbackMask);
+				next += period;
+			}
+		}
+		average.emit(buf + (binStart - start), outBase, span * long(high), long(binEnd - binStart), previous);
+		binStart = binEnd;
+	}
+	while (next <= until) {  // the step at `last`; its level is written by the caller
+		reg = stepLfsr(reg, feedbackMask);
+		next += period;
+	}
+	reg_ = reg;
+	counter_ = backupCounter_ = next;
+	clock = last;
+	return buf + (last - start);
+}
+
 void Channel4::Lfsr::nr3Change(unsigned newNr3, unsigned long cc) {
 	updateBackupCounter(cc);
 	nr3_ = newNr3;
@@ -138,6 +227,9 @@ Channel4::Channel4()
 , soMask_(0)
 , prevOut_(0)
 , nr4_(0)
+, envelopeClocks_(0)
+, nr2_(0)
+, dividerEnvelope_(false)
 , master_(false)
 {
 	setEvent();
@@ -155,7 +247,8 @@ void Channel4::setNr1(unsigned data) {
 }
 
 void Channel4::setNr2(unsigned data) {
-	if (envelopeUnit_.nr2Change(data))
+	nr2_ = data;
+	if (envelopeUnit_.nr2Change(data, envelopeClocks_ != 0))
 		disableMaster_();
 	else
 		staticOutputTest_(cycleCounter_);
@@ -170,6 +263,8 @@ void Channel4::setNr4(unsigned const data) {
 	if (data & 0x80) { // init-bit
 		nr4_ &= 0x7F;
 		master_ = !envelopeUnit_.nr4Init(cycleCounter_);
+		if (dividerEnvelope_)
+			setEnvelopeClocks(master_ ? ((nr2_ & 7) ? nr2_ & 7 : 8) : 0);
 
 		if (master_)
 			lfsr_.nr4Init(cycleCounter_);
@@ -180,6 +275,22 @@ void Channel4::setNr4(unsigned const data) {
 	setEvent();
 }
 
+void Channel4::setEnvelopeClocks(unsigned clocks) {
+	envelopeClocks_ = clocks;
+	envelopeUnit_.reset();
+	setEvent();
+}
+
+void Channel4::clockEnvelope() {
+	if (!master_ || !envelopeClocks_ || --envelopeClocks_)
+		return;
+	const unsigned pace = nr2_ & 7;
+	if (!pace)
+		envelopeClocks_ = 8;
+	else if (envelopeUnit_.clockVolume(cycleCounter_))
+		envelopeClocks_ = pace;
+}
+
 void Channel4::setSo(unsigned long soMask) {
 	soMask_ = soMask;
 	staticOutputTest_(cycleCounter_);
@@ -187,14 +298,21 @@ void Channel4::setSo(unsigned long soMask) {
 }
 
 void Channel4::reset() {
-	cycleCounter_ = 0;
+	noiseAverage_.reset();
+	// cycleCounter >> 12 & 7 represents the frame sequencer position.
+	cycleCounter_ &= 0xFFF;
+	cycleCounter_ += ~(cycleCounter_ + 2) << 1 & 0x1000;
 
 	lfsr_.reset(cycleCounter_);
+	envelopeClocks_ = 0;
 	envelopeUnit_.reset();
 	setEvent();
 }
 
 void Channel4::saveState(SaveState &state) {
+	state.spu.out4.prevOut = prevOut_;
+	state.spu.out4.avgResidual = static_cast<unsigned long>(noiseAverage_.residual());
+	state.spu.out4.avgOutBase = noiseAverage_.outBase();
 	lfsr_.saveState(state, cycleCounter_);
 	envelopeUnit_.saveState(state.spu.ch4.env);
 	lengthCounter_.saveState(state.spu.ch4.lcounter);
@@ -204,8 +322,11 @@ void Channel4::saveState(SaveState &state) {
 }
 
 void Channel4::loadState(SaveState const &state) {
+	noiseAverage_.restore(state.spu.out4.avgResidual, state.spu.out4.avgOutBase);
+	prevOut_ = state.spu.out4.prevOut;
 	lfsr_.loadState(state);
-	envelopeUnit_.loadState(state.spu.ch4.env, state.mem.ioamhram.get()[0x121],
+	nr2_ = state.mem.ioamhram.get()[0x121];
+	envelopeUnit_.loadState(state.spu.ch4.env, nr2_,
 	                        state.spu.cycleCounter);
 	lengthCounter_.loadState(state.spu.ch4.lcounter, state.spu.cycleCounter);
 
@@ -214,47 +335,42 @@ void Channel4::loadState(SaveState const &state) {
 	master_ = state.spu.ch4.master;
 }
 
-void Channel4::update(uint_least32_t *buf, unsigned long const soBaseVol, unsigned long cc, unsigned long const end) {
+void Channel4::update(uint_least32_t *buf, unsigned long const soBaseVol, unsigned long cycles) {
 	unsigned long const outBase = envelopeUnit_.dacIsOn() ? soBaseVol & soMask_ : 0;
 	unsigned long const outLow = outBase * (0 - 15ul);
+	unsigned long const endCycles = cycleCounter_ + cycles;
 
-	while (cc < end) {
+	for (;;) {
 		unsigned long const outHigh = outBase * (envelopeUnit_.getVolume() * 2 - 15ul);
-		unsigned long const nextMajorEvent = std::min(nextEventUnit_->counter(), end);
-		unsigned long out = lfsr_.isHighState() ? outHigh : outLow;
-
-		if (lfsr_.counter() <= nextMajorEvent) {
-			Lfsr lfsr = lfsr_;
-			while (lfsr.counter() <= nextMajorEvent) {
-				*buf += out - prevOut_;
-				prevOut_ = out;
-				buf += lfsr.counter() - cc;
-				cc = lfsr.counter();
-				lfsr.event();
-				out = lfsr.isHighState() ? outHigh : outLow;
-			}
-			lfsr_ = lfsr;
+		unsigned long const nextMajorEvent = std::min(nextEventUnit_->counter(), endCycles);
+		if (outBase && lfsr_.ultrasonic()) {
+			buf = lfsr_.renderBinned(buf, outBase, long(envelopeUnit_.getVolume()) * 2 - 15, nextMajorEvent,
+			                         cycleCounter_, prevOut_, noiseAverage_);
+		} else {
+			noiseAverage_.reset();  // a remainder never outlives the fast path
+			buf = lfsr_.render(buf, outLow, outHigh, nextMajorEvent, cycleCounter_, prevOut_);
 		}
+		unsigned long const out = lfsr_.isHighState() ? outHigh : outLow;
 
-		if (cc < nextMajorEvent) {
+		if (cycleCounter_ < nextMajorEvent) {
 			*buf += out - prevOut_;
 			prevOut_ = out;
-			buf += nextMajorEvent - cc;
-			cc = nextMajorEvent;
+			buf += nextMajorEvent - cycleCounter_;
+			cycleCounter_ = nextMajorEvent;
 		}
 
 		if (nextEventUnit_->counter() == nextMajorEvent) {
 			nextEventUnit_->event();
 			setEvent();
-		}
+		} else
+			break;
 	}
 
-	cycleCounter_ = cc;
-
-	if (cc >= SoundUnit::counter_max) {
-		lengthCounter_.resetCounters(cc);
-		lfsr_.resetCounters(cc);
-		envelopeUnit_.resetCounters(cc);
+	if (cycleCounter_ >= SoundUnit::counter_max) {
+		lengthCounter_.resetCounters(cycleCounter_);
+		lfsr_.resetCounters(cycleCounter_);
+		envelopeUnit_.resetCounters(cycleCounter_);
+		cycleCounter_ -= SoundUnit::counter_max;
 	}
 }
 

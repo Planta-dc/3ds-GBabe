@@ -40,7 +40,10 @@ public:
 	void setNr4(unsigned data);
 	void setSo(unsigned long soMask);
 	bool isActive() const { return master_; }
-	void update(uint_least32_t *buf, unsigned long soBaseVol, unsigned long cc, unsigned long end);
+	unsigned pcmSample() {
+		return master_ && dutyUnit_.isHighState(cycleCounter_) ? envelopeUnit_.getVolume() : 0;
+	}
+	void update(uint_least32_t *buf, unsigned long soBaseVol, unsigned long cycles);
 	void reset();
 	void init(bool cgb);
 	void saveState(SaveState &state);
@@ -81,6 +84,7 @@ private:
 	unsigned long cycleCounter_;
 	unsigned long soMask_;
 	unsigned long prevOut_;
+	BlockAverage average_;
 	unsigned char nr4_;
 	bool master_;
 

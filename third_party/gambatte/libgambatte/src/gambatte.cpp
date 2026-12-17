@@ -30,8 +30,9 @@ struct GB::Priv {
 	CPU cpu;
 	int stateNo;
 	bool gbaCgbMode;
+	unsigned char headerChecksum;   /* 0x14D of the cartridge as loaded: a reset never reads it through a switched bank 0 */
 	
-	Priv() : stateNo(1), gbaCgbMode(false) {}
+	Priv() : stateNo(1), gbaCgbMode(false), headerChecksum(1) {}
 
    void full_init(bool clearSram = true);
 };
@@ -41,6 +42,9 @@ GB::GB() : p_(new Priv) {}
 GB::~GB() {
 	delete p_;
 }
+
+void GB::setSoundDeltaOutput(bool on) { p_->cpu.mem_.setSoundDeltaOutput(on); }
+uint_least32_t *GB::soundRunningSum() { return p_->cpu.mem_.soundRunningSum(); }
 
 long GB::runFor(gambatte::video_pixel_t *const videoBuf, const int pitch,
 			gambatte::uint_least32_t *const soundBuf, std::size_t soundBufSize, unsigned &samples) {
@@ -52,17 +56,11 @@ long GB::runFor(gambatte::video_pixel_t *const videoBuf, const int pitch,
 	
 	return cyclesSinceBlit < 0 ? cyclesSinceBlit : static_cast<long>(samples) - (cyclesSinceBlit >> 1);
 }
-
-void GB::setSoundDeltaOutput(bool on) { p_->cpu.mem_.setSoundDeltaOutput(on); }
-uint_least32_t *GB::soundRunningSum() { return p_->cpu.mem_.soundRunningSum(); }
    
 void GB::Priv::full_init(bool const clearSram) {
-   SaveState state;
-
+   SaveState state{};
+   
    cpu.setStatePtrs(state);
-   /* The header checksum at 0x14D decides the DMG boot F register
-    * (0xB0 when nonzero, 0x80 when 00). Read it from ROM bank 0. */
-   unsigned headerChecksum = cpu.rombank0_ptr() ? ((unsigned char*)cpu.rombank0_ptr())[0x14D] : 0;
    setInitState(state, cpu.isCgb(), gbaCgbMode, clearSram, headerChecksum);
    
    cpu.mem_.bootloader.reset();
@@ -98,7 +96,16 @@ void GB::reset() {
    /* Battery-backed SRAM and RTC must persist across a soft reset
     * (matching real-hardware behavior; the cart battery keeps
     * volatile SRAM alive while the console is power-cycled). */
+   /* full_init restarts the clock from the host time; keep the one the battery holds. */
+   unsigned char clock[32];
+   unsigned size = rtcdata_size();
+   if (size > sizeof(clock) || !rtcdata_ptr())
+      size = 0;
+   else
+      std::memcpy(clock, rtcdata_ptr(), size);
    p_->full_init(false);
+   if (size && rtcdata_ptr() && rtcdata_size() == size)
+      std::memcpy(rtcdata_ptr(), clock, size);
 }
 
 void GB::setInputGetter(InputGetter *getInput) {
@@ -121,10 +128,11 @@ void *GB::rtcdata_ptr() { return p_->cpu.rtcdata_ptr(); }
 unsigned GB::rtcdata_size() { return p_->cpu.rtcdata_size(); }
 
 int GB::load(const void *romdata, unsigned romsize, const unsigned flags) {
-	const int failed = p_->cpu.load(romdata, romsize, flags & (FORCE_DMG | FORCE_CGB), flags & MULTICART_COMPAT);
+	const int failed = p_->cpu.load(romdata, romsize, flags & (FORCE_DMG | FORCE_CGB));
 	
    if (!failed) {
       p_->gbaCgbMode = flags & GBA_CGB;
+      p_->headerChecksum = static_cast<unsigned char const *>(p_->cpu.romimage_ptr())[0x14D];   /* the image may be streamed: read it as loaded */
       p_->full_init();
       p_->stateNo = 1;
    }
@@ -149,7 +157,7 @@ void GB::setDmgPaletteColor(unsigned palNum, unsigned colorNum, unsigned rgb32) 
 }
 
 bool GB::loadState(const void *data, size_t size) {
-   SaveState state;
+   SaveState state{};
    p_->cpu.setStatePtrs(state);
 
    if (StateSaver::loadState(state, data, size)) {
@@ -161,14 +169,14 @@ bool GB::loadState(const void *data, size_t size) {
 }
 
 void GB::saveState(void *data) {
-   SaveState state;
+   SaveState state{};
    p_->cpu.setStatePtrs(state);
    p_->cpu.saveState(state);
    StateSaver::saveState(state, data);
 }
 
 size_t GB::stateSize() const {
-   SaveState state;
+   SaveState state{};
    p_->cpu.setStatePtrs(state);
    p_->cpu.saveState(state);
    return StateSaver::stateSize(state);

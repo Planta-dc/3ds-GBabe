@@ -147,6 +147,14 @@ blippertest: $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o blippertest.c
 		$(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o blippertest.c -lm
 	./gbabe-blippertest
 
+# The instruments themselves: a square/noise/wave pattern fed through the
+# blipper must come out at the right frequency, duty and level - not just a
+# flat passband. -lm for the autocorrelation.
+instrumenttest: $(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o instrumenttest.c
+	$(CC) $(CFLAGS) $(CSTD) $(DEFS) $(INCLUDE) -o gbabe-instrumenttest \
+		$(OBJDIR)/blipper_audio.o $(OBJDIR)/blipper.o instrumenttest.c -lm
+	./gbabe-instrumenttest
+
 # The audio rate matcher, as arithmetic: the control law and the resampler on
 # their own, with no console, no DSP and no timing in the way.
 resamptest: $(ROOT)/source/audio_resample.c $(ROOT)/include/audio_resample.h resamptest.c

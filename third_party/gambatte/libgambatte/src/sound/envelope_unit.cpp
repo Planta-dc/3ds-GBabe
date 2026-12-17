@@ -49,26 +49,26 @@ void EnvelopeUnit::event() {
 	unsigned long const period = nr2_ & 7;
 
 	if (period) {
-		unsigned newVol = volume_;
-		if (nr2_ & 8)
-			++newVol;
-		else
-			--newVol;
-
-		if (newVol < 0x10U) {
-			volume_ = newVol;
-			if (volume_ < 2)
-				volOnOffEvent_(counter_);
-
+		if (clockVolume(counter_))
 			counter_ += period << 15;
-		} else
+		else
 			counter_ = counter_disabled;
 	} else
 		counter_ += 8ul << 15;
 }
 
-bool EnvelopeUnit::nr2Change(unsigned const newNr2) {
-	if (!(nr2_ & 7) && counter_ != counter_disabled)
+bool EnvelopeUnit::clockVolume(unsigned long cc) {
+	const unsigned next = (nr2_ & 8) ? volume_ + 1u : volume_ - 1u;
+	if (next >= 16)
+		return false;
+	volume_ = next;
+	if (volume_ < 2)
+		volOnOffEvent_(cc);
+	return true;
+}
+
+bool EnvelopeUnit::nr2Change(unsigned const newNr2, bool dividerRunning) {
+	if (!(nr2_ & 7) && (dividerRunning || counter_ != counter_disabled))
 		++volume_;
 	else if (!(nr2_ & 8))
 		volume_ += 2;

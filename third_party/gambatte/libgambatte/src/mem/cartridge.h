@@ -82,6 +82,12 @@ namespace gambatte
             return memptrs_.romdata(area);
          }
 
+         /* The cartridge image from its first byte, whatever bank the 0000-3FFF window shows. */
+         unsigned char * romimage() const
+         {
+            return memptrs_.romdata();
+         }
+
          unsigned char * wramdata(unsigned area) const
          {
             return memptrs_.wramdata(area);
@@ -90,6 +96,17 @@ namespace gambatte
          const unsigned char * rdisabledRam() const
          {
             return memptrs_.rdisabledRam();
+         }
+
+         bool mbc2Ram() const { return memptrs_.mbc2Ram(); }
+         unsigned ramAddress(unsigned p) const { return memptrs_.ramAddress(p); }
+
+         unsigned readRam(unsigned p) const {
+            return memptrs_.rsrambankptr()[memptrs_.ramAddress(p)] | (memptrs_.mbc2Ram() ? 0xF0 : 0);
+         }
+
+         void writeRam(unsigned p, unsigned data) {
+            memptrs_.wsrambankptr()[memptrs_.ramAddress(p)] = data | (memptrs_.mbc2Ram() ? 0xF0 : 0);
          }
 
          const unsigned char * rsrambankptr() const
@@ -145,7 +162,7 @@ namespace gambatte
          
          const std::string saveBasePath() const;
          void setSaveDir(const std::string &dir);
-         int loadROM(const void *romdata, unsigned int romsize, unsigned int forceModel, bool multicartCompat);
+         int loadROM(const void *romdata, unsigned int romsize, unsigned int forceModel);
          void setGameGenie(const std::string &codes);
          void clearCheats();
 

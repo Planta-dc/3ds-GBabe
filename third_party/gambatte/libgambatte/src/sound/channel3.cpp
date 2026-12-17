@@ -25,7 +25,66 @@ static inline unsigned toPeriod(unsigned nr3, unsigned nr4) {
 	return 0x800 - ((nr4 << 8 & 0x700) | nr3);
 }
 
+/* At a period of 2 or less the wave steps at 1 MHz or faster and repeats at 32.8 kHz or faster
+ * (65536 / period Hz), above the 16.4 kHz output Nyquist. Bionic Commando: Elite Forces keeps
+ * channel 3 at period 1 (up to 2 million steps a second). Within one update the registers and wave RAM
+ * are fixed (every write first brings the sound up to date), so any window one whole wave long
+ * (32 * period cycles) holds exactly the sum of all 32 samples, whatever its phase. The output is written
+ * as such whole-wave block averages with the remainder carried (block_average.h); only the last, partial
+ * block of an update uses the average share. Position, buffer and timing advance exactly. The resampler
+ * cannot remove a wave at an exact multiple of its 32768 Hz rate: stepped through it, the wave folds
+ * down to a false low-frequency level (68% too high for a 65.5 kHz wave, tests/gb_wave). Tests build
+ * with BB_GB_WAVE_EXACT to compare. */
+#ifdef BB_GB_WAVE_EXACT
+enum { ultrasonic_period = 0 };
+#else
+enum { ultrasonic_period = 2 };
+#endif
+
 namespace gambatte {
+
+void Channel3::updateUltrasonic(uint_least32_t *buf, unsigned long const outBase, unsigned long const cycles) {
+	unsigned long const endCycles = cycleCounter_ + cycles;
+	unsigned long const period = toPeriod(nr3_, nr4_);
+	unsigned long const block = 32 * period;  // one whole wave
+	unsigned sum = 0;
+	for (unsigned i = 0; i < sizeof waveRam_; ++i)
+		sum += (waveRam_[i] >> 4 >> rshift_) + ((waveRam_[i] & 0xF) >> rshift_);
+
+	for (;;) {
+		unsigned long const nextMajorEvent = std::min(lengthCounter_.counter(), endCycles);
+		while (cycleCounter_ < nextMajorEvent) {
+			if (!master_ || waveCounter_ > cycleCounter_ + period) {
+				/* No fetch within one step: after a trigger (period + 3 cycles), after a frequency write
+				 * without trigger (the old countdown runs on), or while stopped. The exact path holds the
+				 * current sample until the next fetch; so does this. */
+				unsigned long const holdEnd = std::min(waveCounter_, nextMajorEvent);
+				unsigned long const out = (master_ ? waveSample() * 2 - 15ul : 0 - 15ul) * outBase;
+				if (out != prevOut_) {
+					*buf += out - prevOut_;
+					prevOut_ = out;
+				}
+				average_.reset();
+				buf += holdEnd - cycleCounter_;
+				cycleCounter_ = holdEnd;
+				updateWaveCounter(cycleCounter_);
+				continue;
+			}
+			unsigned long const len = std::min(block, nextMajorEvent - cycleCounter_);
+			/* (sample * 2 - 15) + 15 = 2 * sample over len cycles of the repeating wave is 2 * sum * len / 32:
+			 * passed with the cycles counted in 32nds so no fraction is dropped on a partial block. */
+			average_.emit(buf, outBase, long(2 * sum * len), long(32 * len), prevOut_);
+			buf += len;
+			cycleCounter_ += len;
+		}
+		updateWaveCounter(cycleCounter_);
+
+		if (lengthCounter_.counter() == nextMajorEvent) {
+			lengthCounter_.event();
+		} else
+			break;
+	}
+}
 
 Channel3::Channel3()
 : disableMaster_(master_, waveCounter_)
@@ -73,6 +132,11 @@ void Channel3::setNr4(unsigned const data) {
 				std::memcpy(waveRam_, waveRam_ + (pos & ~3), 4);
 		}
 
+		// A trigger keeps the last fetched sample even if the channel
+		// stopped. Preserve it when the position resets to the high nibble.
+		if (wavePos_ & 1)
+			sampleBuf_ = (sampleBuf_ & 0x0F) * 0x11;
+
 		master_ = true;
 		wavePos_ = 0;
 		lastReadTime_ = waveCounter_ = cycleCounter_ + toPeriod(nr3_, data) + 3;
@@ -84,7 +148,11 @@ void Channel3::setSo(unsigned long soMask) {
 }
 
 void Channel3::reset() {
-	cycleCounter_ = 0;
+	average_.reset();
+	// cycleCounter >> 12 & 7 represents the frame sequencer position.
+	cycleCounter_ &= 0xFFF;
+	cycleCounter_ += ~(cycleCounter_ + 2) << 1 & 0x1000;
+
 	sampleBuf_ = 0;
 }
 
@@ -97,6 +165,9 @@ void Channel3::setStatePtrs(SaveState &state) {
 }
 
 void Channel3::saveState(SaveState &state) const {
+	state.spu.out3.prevOut = prevOut_;
+	state.spu.out3.avgResidual = static_cast<unsigned long>(average_.residual());
+	state.spu.out3.avgOutBase = average_.outBase();
 	lengthCounter_.saveState(state.spu.ch3.lcounter);
 
 	state.spu.ch3.waveCounter = waveCounter_;
@@ -109,6 +180,8 @@ void Channel3::saveState(SaveState &state) const {
 }
 
 void Channel3::loadState(SaveState const &state) {
+	average_.restore(state.spu.out3.avgResidual, state.spu.out3.avgOutBase);
+	prevOut_ = state.spu.out3.prevOut;
 	lengthCounter_.loadState(state.spu.ch3.lcounter, state.spu.cycleCounter);
 
 	cycleCounter_ = state.spu.cycleCounter;
@@ -139,80 +212,73 @@ void Channel3::updateWaveCounter(unsigned long const cc) {
 	}
 }
 
-void Channel3::update(uint_least32_t *buf, unsigned long const soBaseVol, unsigned long cc, unsigned long const end) {
-	unsigned long const outBase = nr0_ ? soBaseVol & soMask_ : 0;
+void Channel3::update(uint_least32_t *buf, unsigned long const soBaseVol, unsigned long cycles) {
+	unsigned long const outBase = nr0_/* & 0x80*/ ? soBaseVol & soMask_ : 0;
 
-	if (outBase && rshift_ != 4) {
-		while (std::min(waveCounter_, lengthCounter_.counter()) <= end) {
+	if (outBase && rshift_ != 4 && toPeriod(nr3_, nr4_) <= ultrasonic_period) {
+		updateUltrasonic(buf, outBase, cycles);
+	} else if (outBase && rshift_ != 4) {
+		average_.reset();  // a remainder never outlives the fast path
+		unsigned long const endCycles = cycleCounter_ + cycles;
+
+		for (;;) {
 			unsigned long const nextMajorEvent =
-				std::min(lengthCounter_.counter(), end);
+				std::min(lengthCounter_.counter(), endCycles);
 			unsigned long out = master_
-				? ((sampleBuf_ >> (~wavePos_ << 2 & 4) & 0xF) >> rshift_) * 2 - 15ul
+				? waveSample() * 2 - 15ul
 				: 0 - 15ul;
 			out *= outBase;
-			unsigned long cnt = waveCounter_, prevOut = prevOut_;
 
-			while (cnt <= nextMajorEvent) {
-				*buf += out - prevOut;
-				prevOut = out;
-				buf += cnt - cc;
-				cc = cnt;
-				cnt += toPeriod(nr3_, nr4_);
+			while (waveCounter_ <= nextMajorEvent) {
+				*buf += out - prevOut_;
+				prevOut_ = out;
+				buf += waveCounter_ - cycleCounter_;
+				cycleCounter_ = waveCounter_;
+
+				lastReadTime_ = waveCounter_;
+				waveCounter_ += toPeriod(nr3_, nr4_);
 				++wavePos_;
 				wavePos_ &= 0x1F;
 				sampleBuf_ = waveRam_[wavePos_ >> 1];
-				out = ((sampleBuf_ >> (~wavePos_ << 2 & 4) & 0xF) >> rshift_) * 2 - 15ul;
+				out = waveSample() * 2 - 15ul;
 				out *= outBase;
 			}
 
-			if (cnt != waveCounter_) {
-				prevOut_ = prevOut;
-				waveCounter_ = cnt;
-				lastReadTime_ = cc;
-			}
-
-			if (cc < nextMajorEvent) {
+			if (cycleCounter_ < nextMajorEvent) {
 				*buf += out - prevOut_;
 				prevOut_ = out;
-				buf += nextMajorEvent - cc;
-				cc = nextMajorEvent;
+				buf += nextMajorEvent - cycleCounter_;
+				cycleCounter_ = nextMajorEvent;
 			}
 
-			if (lengthCounter_.counter() == nextMajorEvent)
+			if (lengthCounter_.counter() == nextMajorEvent) {
 				lengthCounter_.event();
-		}
-
-		if (cc < end) {
-			unsigned long out = master_
-				? ((sampleBuf_ >> (~wavePos_ << 2 & 4) & 0xF) >> rshift_) * 2 - 15ul
-				: 0 - 15ul;
-			out *= outBase;
-			*buf += out - prevOut_;
-			prevOut_ = out;
-			cc = end;
+			} else
+				break;
 		}
 	} else {
+		average_.reset();
 		unsigned long const out = outBase * (0 - 15ul);
 		*buf += out - prevOut_;
 		prevOut_ = out;
-		cc = end;
-		while (lengthCounter_.counter() <= cc) {
+		cycleCounter_ += cycles;
+
+		while (lengthCounter_.counter() <= cycleCounter_) {
 			updateWaveCounter(lengthCounter_.counter());
 			lengthCounter_.event();
 		}
 
-		updateWaveCounter(cc);
+		updateWaveCounter(cycleCounter_);
 	}
 
-	cycleCounter_ = cc;
-
-	if (cc >= SoundUnit::counter_max) {
-		lengthCounter_.resetCounters(cc);
+	if (cycleCounter_ >= SoundUnit::counter_max) {
+		lengthCounter_.resetCounters(cycleCounter_);
 
 		if (waveCounter_ != SoundUnit::counter_disabled)
 			waveCounter_ -= SoundUnit::counter_max;
 
 		lastReadTime_ -= SoundUnit::counter_max;
+		cycleCounter_ -= SoundUnit::counter_max;
 	}
 }
 

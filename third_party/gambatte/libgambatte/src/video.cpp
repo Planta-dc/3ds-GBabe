@@ -32,21 +32,30 @@ void LCD::reset(const unsigned char *const oamram, unsigned char const *vram, co
    refreshPalettes();
 }
 
-static unsigned long mode2IrqSchedule(const unsigned statReg, const LyCounter &lyCounter, const unsigned long cycleCounter)
+static unsigned mode2IrqLead(const bool cgb)
+{
+   // On DMG, the OAM interrupt source rises one dot before STAT enters mode 2.
+   // CGB has its own HALT wake latency and uses the existing four-cycle lead.
+   return cgb ? 4 : 1;
+}
+
+static unsigned long mode2IrqSchedule(const unsigned statReg, const LyCounter &lyCounter,
+                                      const unsigned long cycleCounter, const bool cgb)
 {
    if (!(statReg & 0x20))
       return disabled_time;
 
    unsigned next = lyCounter.time() - cycleCounter;
+   const unsigned lead = mode2IrqLead(cgb);
 
-   if (lyCounter.ly() >= 143 || (lyCounter.ly() == 142 && next <= 4) || (statReg & 0x08))
+   if (lyCounter.ly() >= 143 || (lyCounter.ly() == 142 && next <= lead) || (statReg & 0x08))
       next += (153u - lyCounter.ly()) * lyCounter.lineTime();
    else
    {
-      if (next <= 4)
+      if (next <= lead)
          next += lyCounter.lineTime();
 
-      next -= 4;
+      next -= lead;
    }
 
    return cycleCounter + next;
@@ -117,7 +126,7 @@ void LCD::loadState(const SaveState &state, const unsigned char *const oamram)
       eventTimes_.setm<SPRITE_MAP>(SpriteMapper::schedule(ppu_.lyCounter(), ppu_.now()));
       eventTimes_.setm<LYC_IRQ>(lycIrq_.time());
       eventTimes_.setm<MODE1_IRQ>(ppu_.lyCounter().nextFrameCycle(144 * 456, ppu_.now()));
-      eventTimes_.setm<MODE2_IRQ>(mode2IrqSchedule(statReg_, ppu_.lyCounter(), ppu_.now()));
+      eventTimes_.setm<MODE2_IRQ>(mode2IrqSchedule(statReg_, ppu_.lyCounter(), ppu_.now(), ppu_.cgb()));
       eventTimes_.setm<MODE0_IRQ>((statReg_ & 0x08) ? ppu_.now() + state.ppu.nextM0Irq : static_cast<unsigned long>(disabled_time));
       eventTimes_.setm<HDMA_REQ>(state.mem.hdmaTransfer
             ? nextHdmaTime(ppu_.lastM0Time(), nextM0Time_.predictedNextM0Time(), ppu_.now(), isDoubleSpeed())
@@ -201,7 +210,7 @@ void LCD::speedChange(const unsigned long cycleCounter)
       eventTimes_.setm<SPRITE_MAP>(SpriteMapper::schedule(ppu_.lyCounter(), cycleCounter));
       eventTimes_.setm<LYC_IRQ>(lycIrq_.time());
       eventTimes_.setm<MODE1_IRQ>(ppu_.lyCounter().nextFrameCycle(144 * 456, cycleCounter));
-      eventTimes_.setm<MODE2_IRQ>(mode2IrqSchedule(statReg_, ppu_.lyCounter(), cycleCounter));
+      eventTimes_.setm<MODE2_IRQ>(mode2IrqSchedule(statReg_, ppu_.lyCounter(), cycleCounter, ppu_.cgb()));
 
       if (eventTimes_(MODE0_IRQ) != disabled_time && eventTimes_(MODE0_IRQ) - cycleCounter > 1)
          eventTimes_.setm<MODE0_IRQ>(m0IrqTimeFromXpos166Time(ppu_.predictedNextXposTime(166), ppu_.cgb(), isDoubleSpeed()));
@@ -294,10 +303,14 @@ void LCD::doCgbBgColorChange(unsigned index, const unsigned data, const unsigned
       doCgbColorChange(bgpData_, ppu_.bgPalette(), index, data);
       /* CGB BCPD writes one 16-bit colour entry at a time
        * (palette[index >> 1] in doCgbColorChange).  Each CGB palette
-       * has 4 entries x 2 bytes = 8 bytes, so the affected palette
-       * is (index >> 1) >> 2 = index >> 3.  Only that slot needs
-       * its expansion rebuilt. */
+       * has 4 entries x 2 bytes = 8 bytes: the write changes color
+       * (index >> 1) & 3 of palette index >> 3, and only the expanded
+       * pairs holding that color. */
+#ifdef BB_GB_PALETTE_FULL_REBUILD   /* tests compare pictures against the whole-palette rebuild */
       ppu_.refreshBgPaletteExpansion(index >> 3);
+#else
+      ppu_.refreshBgPaletteColor(index >> 3, (index >> 1) & 3);
+#endif
    }
 }
 
@@ -404,7 +417,7 @@ void LCD::oamChange(const unsigned char *const oamram, const unsigned long cc) {
       eventTimes_.setm<SPRITE_MAP>(SpriteMapper::schedule(ppu_.lyCounter(), cc));
 }
 
-void LCD::lcdcChange(const unsigned data, const unsigned long cc) {
+void LCD::lcdcChange(const unsigned data, const unsigned long cc, const bool previousLycMatch) {
    const unsigned oldLcdc = ppu_.lcdc();
    update(cc);
 
@@ -416,7 +429,9 @@ void LCD::lcdcChange(const unsigned data, const unsigned long cc) {
          lycIrq_.lcdReset();
          m0Irq_.lcdReset(statReg_, lycIrq_.lycReg());
 
-         if (lycIrq_.lycReg() == 0 && (statReg_ & 0x40))
+         // The comparison is frozen while LCDC is off. On restart, an
+         // existing match holds the STAT line high without a new edge.
+         if (!previousLycMatch && lycIrq_.lycReg() == 0 && (statReg_ & 0x40))
             eventTimes_.flagIrq(2);
 
          nextM0Time_.predictNextM0Time(ppu_);
@@ -426,7 +441,7 @@ void LCD::lcdcChange(const unsigned data, const unsigned long cc) {
          eventTimes_.setm<SPRITE_MAP>(SpriteMapper::schedule(ppu_.lyCounter(), cc));
          eventTimes_.setm<LYC_IRQ>(lycIrq_.time());
          eventTimes_.setm<MODE1_IRQ>(ppu_.lyCounter().nextFrameCycle(144 * 456, cc));
-         eventTimes_.setm<MODE2_IRQ>(mode2IrqSchedule(statReg_, ppu_.lyCounter(), cc));
+         eventTimes_.setm<MODE2_IRQ>(mode2IrqSchedule(statReg_, ppu_.lyCounter(), cc, ppu_.cgb()));
 
          if (statReg_ & 0x08)
             eventTimes_.setm<MODE0_IRQ>(m0IrqTimeFromXpos166Time(ppu_.predictedNextXposTime(166), ppu_.cgb(), isDoubleSpeed()));
@@ -575,7 +590,7 @@ void LCD::lcdstatChange(const unsigned data, const unsigned long cc)
          eventTimes_.setm<MODE0_IRQ>(m0IrqTimeFromXpos166Time(ppu_.predictedNextXposTime(166), ppu_.cgb(), isDoubleSpeed()));
       }
 
-      eventTimes_.setm<MODE2_IRQ>(mode2IrqSchedule(data, ppu_.lyCounter(), cc));
+      eventTimes_.setm<MODE2_IRQ>(mode2IrqSchedule(data, ppu_.lyCounter(), cc, ppu_.cgb()));
       eventTimes_.setm<LYC_IRQ>(lycIrq_.time());
    }
 
@@ -688,9 +703,9 @@ inline void LCD::doMode2IrqEvent()
       unsigned long nextTime = eventTimes_(MODE2_IRQ) + ppu_.lyCounter().lineTime();
 
       if (ly == 0)
-         nextTime -= 4;
+         nextTime -= mode2IrqLead(ppu_.cgb());
       else if (ly == 143)
-         nextTime += ppu_.lyCounter().lineTime() * 10 + 4;
+         nextTime += ppu_.lyCounter().lineTime() * 10 + mode2IrqLead(ppu_.cgb());
 
       eventTimes_.setm<MODE2_IRQ>(nextTime);
    }
@@ -706,7 +721,13 @@ inline void LCD::event()
          switch (eventTimes_.nextMemEvent())
          {
             case MODE1_IRQ:
-               eventTimes_.flagIrq((m1IrqStatReg_ & 0x18) == 0x10 ? 3 : 1);
+               {
+                  const bool mode1Edge = (m1IrqStatReg_ & 0x18) == 0x10;
+                  // DMG can assert the OAM STAT source on entry to VBlank.
+                  const bool dmgMode2Edge = !ppu_.cgb() && (m1IrqStatReg_ & 0x28) == 0x20
+                     && (!(m1IrqStatReg_ & 0x40) || lycIrq_.lycReg() != 143);
+                  eventTimes_.flagIrq(mode1Edge || dmgMode2Edge ? 3 : 1);
+               }
                m1IrqStatReg_ = statReg_;
                eventTimes_.setm<MODE1_IRQ>(eventTimes_(MODE1_IRQ) + (70224 << (unsigned)isDoubleSpeed()));
                break;

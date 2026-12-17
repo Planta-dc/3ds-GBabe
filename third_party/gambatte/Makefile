@@ -35,7 +35,7 @@ CORE_FLAGS := -DVIDEO_RGB565 -DHAVE_STDINT_H -D__LIBRETRO__ -DNDEBUG \
 
 # The front-end's headers (log.h) live at the repository root.
 ROOT    ?= ../..
-INCLUDE := -Ilibgambatte/include -Ilibgambatte/src -Icompat -I$(ROOT)/include -I.
+INCLUDE := -Ilibgambatte/include -Ilibgambatte/src -Ilibgambatte/common -Icompat -I$(ROOT)/include -I.
 
 SRC := $(sort $(wildcard libgambatte/src/*.cpp) \
               $(wildcard libgambatte/src/*/*.cpp) \

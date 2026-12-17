@@ -37,22 +37,27 @@ namespace gambatte
             return activeData_;
          }
 
-         uint64_t& getBaseTime()
+         /* The whole clock a battery keeps (not only its base time): the base, the halt time,
+          * the halt and day-carry flags in dh, and the latched registers. A frontend stores and
+          * restores these bytes; writing them replaces the live state. 24 bytes, little endian. */
+         struct Persist
          {
-            return baseTime_;
-         }
+            uint64_t base;
+            uint64_t halt;
+            unsigned char dh, dl, h, m, s, latch, pad[2];
+         };
 
-         void setBaseTime(const uint64_t baseTime)
+         Persist &persist()
          {
-            baseTime_ = baseTime;
+            return p_;
          }
 
          void latch(const unsigned data)
          {
-            if (!lastLatchData_ && data == 1)
+            if (!p_.latch && data == 1)
                doLatch();
 
-            lastLatchData_ = data;
+            p_.latch = data != 0;
          }
 
          void saveState(SaveState &state) const;
@@ -78,17 +83,12 @@ namespace gambatte
       private:
          unsigned char *activeData_;
          void (Rtc::*activeSet_)(unsigned);
-         uint64_t baseTime_;
-         uint64_t haltTime_;
+         Persist p_;
          unsigned char index_;
-         unsigned char dataDh_;
-         unsigned char dataDl_;
-         unsigned char dataH_;
-         unsigned char dataM_;
-         unsigned char dataS_;
          bool enabled_;
-         bool lastLatchData_;
 
+         uint64_t elapsed(uint64_t now);
+         void setField(unsigned value, unsigned unit, unsigned range);
          void doLatch();
          void doSwapActive();
          void setDh(unsigned new_dh);

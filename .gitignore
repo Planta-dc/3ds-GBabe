@@ -27,6 +27,10 @@ tools/host/gbabe-logtest
 tools/host/gbabe-dectest
 tools/host/gbabe-resamptest
 tools/host/gbabe-audiospeed
+tools/host/gbabe-instrumenttest
+tools/host/gbabe-blippertest
+tools/host/gbabe-dmgaudio
+tools/host/gbabe-dmgaudio
 tools/host/logtest.log
 tools/host/*.ppm
 tools/host/*.png

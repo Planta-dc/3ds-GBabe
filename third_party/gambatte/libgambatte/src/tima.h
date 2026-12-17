@@ -42,7 +42,8 @@ public:
 	void resetCc(unsigned long oldCc, unsigned long newCc, TimaInterruptRequester timaIrq);
 	void setTima(unsigned tima, unsigned long cc, TimaInterruptRequester timaIrq);
 	void setTma(unsigned tma, unsigned long cc, TimaInterruptRequester timaIrq);
-	void setTac(unsigned tac, unsigned long cc, TimaInterruptRequester timaIrq);
+	void setTac(unsigned tac, unsigned long cc, unsigned long divider, TimaInterruptRequester timaIrq);
+	void resetDivider(unsigned long cc, unsigned long divider, TimaInterruptRequester timaIrq);
 	unsigned tima(unsigned long cc);
 	void doIrqEvent(TimaInterruptRequester timaIrq);
 

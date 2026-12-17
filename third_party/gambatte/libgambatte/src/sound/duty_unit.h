@@ -19,6 +19,7 @@
 #ifndef DUTY_UNIT_H
 #define DUTY_UNIT_H
 
+#include "block_average.h"
 #include "sound_unit.h"
 #include "master_disabler.h"
 #include "../savestate.h"
@@ -31,6 +32,22 @@ public:
 	virtual void event();
 	virtual void resetCounters(unsigned long oldCc);
 	bool isHighState() const { return high_; }
+	/* Period 8 or less: the square repeats at 32.8 kHz or faster, above the output Nyquist, so its
+	 * channel is played as 32-cycle block averages (block_average.h; tests build with BB_GB_SQUARE_EXACT). */
+#ifdef BB_GB_SQUARE_EXACT
+	bool ultrasonic() const { return false; }
+#else
+	bool ultrasonic() const { return period_ <= 8; }
+#endif
+	/* Steps every edge at or before `until`, writing block averages for [clock, last edge); the caller
+	 * writes the level after the last edge, as for the exact path. span = level + 15 while high. */
+	uint_least32_t *renderBlocks(uint_least32_t *buf, unsigned long outBase, long span, unsigned long until,
+	                             unsigned long &clock, unsigned long &previous, BlockAverage &average);
+	bool isHighState(unsigned long cc) {
+		if (!enableEvents_)
+			updatePos(cc);
+		return high_;
+	}
 	void nr1Change(unsigned newNr1, unsigned long cc);
 	void nr3Change(unsigned newNr3, unsigned long cc);
 	void nr4Change(unsigned newNr4, unsigned long cc);

@@ -12,10 +12,13 @@
  * The test covers:
  *   - the rate and the joins: one output per 64 inputs, the same output for
  *     any block size the caller hands over, and no glitch at a block boundary;
- *   - the passband: a 1 kHz tone comes out at the amplitude it went in at;
+ *   - the passband: a 1 kHz tone comes out at the blipper's designed
+ *     -8.5 dB gain, flat across the band - the level every reference
+ *     implementation (gambate-libretro, RetroArch, BreadBox) plays
+ *     directly, with no gain stage;
  *   - the stopband: tones above the 16.384 kHz Nyquist must not come back as
  *     audible tones. This is the check the old box filter fails;
- *   - DC and full scale.
+ *   - DC and full scale (no clip: a full-scale square stays in int16).
  *
  * The aliasing figure is exact rather than statistical: a tone at f0 sampled
  * at 2.097 MHz comes out of a 64:1 decimator at the single frequency it folds
@@ -296,11 +299,13 @@ static void check_passband(void)
 	static const double freqs[] = { 440.0, 1000.0, 5000.0, 8000.0, 12000.0 };
 	int ok = 1;
 
-	/* The blipper's designed gain is about -8.5 dB, but blipper_audio_run
-	 * compensates it with a x2.66 gain stage, so the passband comes out
-	 * near unity. The passband should be flat (within 1 dB of 0) up to
-	 * the corner. */
-	const double nominal = 0.0;
+	/* The blipper's designed passband gain is about -8.5 dB. That is the
+	 * intended output level of the 64:1 decimating FIR and is what every
+	 * reference implementation (gambate-libretro, RetroArch, BreadBox)
+	 * plays directly, with no gain stage. blipper_audio_run does NOT
+	 * compensate it - compensating (x2.66) clips a full-scale square.
+	 * The passband should be flat (within ~1 dB) up to the corner. */
+	const double nominal = -8.5;
 
 	for (size_t i = 0; i < sizeof freqs / sizeof freqs[0]; i++)
 	{
@@ -320,7 +325,7 @@ static void check_passband(void)
 			ok = 0;
 	}
 
-	check("the passband keeps the programme's amplitude", ok);
+	check("the passband keeps the programme's amplitude at the blipper's gain", ok);
 }
 
 static void check_dc(void)
@@ -354,10 +359,12 @@ static void check_full_scale(void)
 	}
 
 	printf("+-30000 square in, %d..%d out\n", (int)trough, (int)peak);
-	/* With gain compensation (x2.66), a 30000 square comes out around
-	 * 30000. The test checks it keeps its level and does not wrap. */
-	check("a full-scale square keeps its level and does not wrap",
-	      peak > 20000 && trough < -20000 && peak <= 32767 && trough >= -32768);
+	/* No gain compensation: the blipper's -8.5 dB gain puts a full-scale
+	 * square at about +-11500, well inside int16. The point is that it
+	 * does NOT wrap: a gain stage that pushed it to +-34000 would clip
+	 * and distort every loud passage. */
+	check("a full-scale square stays in range (no clip) at the blipper's gain",
+	      peak > 8000 && trough < -8000 && peak <= 32767 && trough >= -32768);
 }
 
 static double now_ms(void)
@@ -401,7 +408,7 @@ int main(void)
 	check_full_scale();
 
 	printf("\naliasing: a tone above the output's Nyquist coming back in band\n");
-	printf("(0 dB is a full-scale 12 000 tone; lower is better)\n");
+	printf("(-8.5 dB is the blipper's designed passband gain; lower is better)\n");
 
 	measure_alias("20 kHz", 20000.0);
 	measure_alias("50 kHz", 50000.0);

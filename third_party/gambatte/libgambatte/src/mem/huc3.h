@@ -36,13 +36,17 @@ struct SaveState;
 class HuC3Chip {
 public:
 	HuC3Chip();
-	uint64_t baseTime() const { return baseTime_; }
-	void setBaseTime(uint64_t baseTime) { baseTime_ = baseTime; }
-
-	uint64_t& getBaseTime()
+	/* The clock a battery keeps: base and halt time, the halted flag and the latched value (24 bytes,
+	 * little endian). A frontend stores and restores these bytes; writing them replaces the live state. */
+	struct Persist
 	{
-		return baseTime_;
-	}
+		uint64_t base;
+		uint64_t halt;
+		uint32_t data;
+		unsigned char halted, pad[3];
+	};
+
+	Persist &persist() { return p_; }
 
 	void saveState(SaveState &state) const;
 	void loadState(SaveState const &state);
@@ -57,9 +61,7 @@ public:
 	void write(unsigned p, unsigned data);
 
 private:
-	uint64_t baseTime_;
-	uint64_t haltTime_;
-	unsigned dataTime_;
+	Persist p_;
     unsigned writingTime_;
     unsigned char ramValue_;
     unsigned char shift_;
@@ -67,7 +69,6 @@ private:
     unsigned char modeflag_;
     unsigned long irBaseCycle_;
 	bool enabled_;
-    bool halted_;
     bool irReceivingPulse_;
 
 	void doLatch();

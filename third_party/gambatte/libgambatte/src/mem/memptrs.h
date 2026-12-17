@@ -36,7 +36,8 @@ namespace gambatte
          {
             READ_EN  = 1,
             WRITE_EN = 2,
-            RTC_EN   = 4
+            RTC_EN   = 4,
+            MBC2_RAM = 8
          };
 
          MemPtrs();
@@ -126,6 +127,8 @@ namespace gambatte
          void setRombank0(unsigned bank);
          void setRombank(unsigned bank);
          void setRambank(unsigned ramFlags, unsigned rambank);
+         bool mbc2Ram() const { return mbc2Ram_; }
+         unsigned ramAddress(unsigned p) const { return mbc2Ram_ ? 0xA000 | (p & 0x1FF) : p; }
          void setVrambank(unsigned bank) { vrambankptr_ = vramdata() + bank * 0x2000ul - 0x8000; }
          void setWrambank(unsigned bank);
          void setOamDmaSrc(OamDmaSrc oamDmaSrc);
@@ -142,6 +145,11 @@ namespace gambatte
          unsigned char *rambankdata_;
          unsigned char *wramdataend_;
          OamDmaSrc oamDmaSrc_;
+         bool mbc2Ram_;
+         void freeChunk();
+      public:
+         bool allocated() const { return memchunk_ != 0; }
+      private:
          MemPtrs(const MemPtrs &);
          MemPtrs & operator=(const MemPtrs &);
          void disconnectOamDmaAreas();
