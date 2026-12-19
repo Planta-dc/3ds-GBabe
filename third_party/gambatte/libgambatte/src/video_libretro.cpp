@@ -22,6 +22,13 @@
 #include <algorithm>
 #include <cmath>
 
+/* Optional frontend hook: bumped once per CGB palette colour conversion in
+ * doCgbColorChange(), so the frontend can count `pal=` conversions (the
+ * gamma round trip a CGB palette register write costs, which a fade pays
+ * heavily). Weak so the core still builds and links standalone - the
+ * 3DS frontend (emu_gambatte.cpp) supplies the definition. */
+extern "C" void gbabe_cgb_palette_bump(void) __attribute__((weak));
+
 /* GBC colour correction factors */
 #define GBC_CC_LUM 0.94f
 #define GBC_CC_R   0.82f
@@ -136,6 +143,8 @@ namespace gambatte
    void LCD::doCgbColorChange(unsigned char *const pdata,
          video_pixel_t *const palette, unsigned index, const unsigned data)
    {
+      if (gbabe_cgb_palette_bump)
+         gbabe_cgb_palette_bump();
       pdata[index] = data;
       index >>= 1;
       palette[index] = gbcToRgb32(pdata[index << 1] | pdata[(index << 1) + 1] << 8);

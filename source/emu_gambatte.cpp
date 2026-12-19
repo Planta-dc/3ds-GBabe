@@ -592,8 +592,14 @@ static u64 emu_ticks_, audio_ticks_, push_ticks_;
  * colour correction on (the default) that is a gamma round trip per call. A
  * fade rewrites all 64 entries repeatedly, which is the only time it can cost
  * anything - and it is the one part of a Game Boy Color frame that a monochrome
- * game does not pay. Counted here, logged as `pal=`. */
-extern "C" unsigned long gbabe_cgb_palette_count(void);
+ * game does not pay. Counted here, logged as `pal=`.
+ *
+ * The core calls gbabe_cgb_palette_bump() (a weak hook in
+ * libgambatte/src/video_libretro.cpp, fired from doCgbColorChange) on every
+ * CGB palette colour conversion; this is the cumulative count it maintains. */
+static unsigned long cgb_palette_conv_count;
+extern "C" void gbabe_cgb_palette_bump(void) { cgb_palette_conv_count++; }
+extern "C" unsigned long gbabe_cgb_palette_count(void) { return cgb_palette_conv_count; }
 static unsigned long palette_mark_;
 
 extern "C" void emu_run_frame(void)
